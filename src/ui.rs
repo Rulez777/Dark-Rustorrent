@@ -76,6 +76,15 @@ pub enum UiCommand {
         limit: usize,
         reply: mpsc::Sender<UiCommandResult>,
     },
+    SetRatioControl {
+        config: crate::ratio_control::RatioControlConfig,
+        reply: mpsc::Sender<UiCommandResult>,
+    },
+    SetTorrentRatioMode {
+        torrent_id: u64,
+        mode: Option<crate::ratio_control::RatioMode>,
+        reply: mpsc::Sender<UiCommandResult>,
+    },
     SetLabel {
         torrent_id: u64,
         label: String,
@@ -218,6 +227,20 @@ pub struct UiState {
     pub proxy_label: String,
     pub download_history_bps: Vec<f64>,
     pub upload_history_bps: Vec<f64>,
+    pub ratio_mode: String,
+    pub ratio_left_mode: String,
+    pub ratio_suppress_completed: bool,
+    pub ratio_dry_run: bool,
+    pub ratio_up_multiplier: f64,
+    pub ratio_down_multiplier: f64,
+    pub ratio_down_to_up_multiplier: f64,
+    pub ratio_sim_up_min_kbps: u64,
+    pub ratio_sim_up_max_kbps: u64,
+    pub ratio_target_ratio: f64,
+    pub ratio_require_peers: bool,
+    pub client_emulation: String,
+    pub session_reported_downloaded_bytes: u64,
+    pub session_reported_uploaded_bytes: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -248,6 +271,9 @@ pub struct UiTorrent {
     pub trackers: Vec<String>,
     pub peer_country_counts: Vec<(String, u32)>,
     pub meta_version: u8,
+    pub reported_downloaded_bytes: u64,
+    pub reported_uploaded_bytes: u64,
+    pub ratio_mode_override: String,
 }
 
 /// One connected peer, as the Peers tab shows it.
@@ -654,6 +680,10 @@ fn handle_connection(
             "/settings/seed-ratio" => handle_set_seed_ratio(&request, &cmd_tx).map(|_| None),
             "/settings/peer-profile" => handle_set_peer_profile(&request, &cmd_tx).map(|_| None),
             "/settings/peer-limit" => handle_set_peer_limit(&request, &cmd_tx).map(|_| None),
+            "/settings/ratio-control" => {
+                handle_set_ratio_control(&request, &state, &cmd_tx).map(|_| None)
+            }
+            "/torrent/ratio-control" => handle_set_torrent_ratio_mode(&request, &cmd_tx).map(|_| None),
             "/torrent/set-label" => handle_set_label(&request, &state, &cmd_tx).map(|_| None),
             "/torrent/add-tracker" => handle_add_tracker(&request, &cmd_tx).map(|_| None),
             "/torrent/remove-tracker" => handle_remove_tracker(&request, &cmd_tx).map(|_| None),
@@ -693,7 +723,7 @@ fn handle_connection(
         let content_type = match path.as_str() {
             "/" | "/index.html" => "text/html; charset=utf-8",
             "/status" | "/search/status" | "/search/catalog" | "/rss/status" | "/torrent/files"
-            | "/torrent/peers" => "application/json",
+            | "/torrent/peers" | "/ratio-control/log" => "application/json",
             _ => return send_api_error_with_status(stream, 404, "unknown endpoint"),
         };
         return send_head(stream, content_type);
@@ -715,6 +745,10 @@ fn handle_connection(
     }
     if path == "/rss/status" {
         let body = rss_status_json();
+        return send_json_body(stream, 200, &body);
+    }
+    if path == "/ratio-control/log" {
+        let body = crate::ratio_control::announce_log_json();
         return send_json_body(stream, 200, &body);
     }
 
@@ -804,6 +838,8 @@ fn post_body_limit(path: &str) -> Option<usize> {
         | "/settings/seed-ratio"
         | "/settings/peer-profile"
         | "/settings/peer-limit"
+        | "/settings/ratio-control"
+        | "/torrent/ratio-control"
         | "/torrent/set-label"
         | "/torrent/add-tracker"
         | "/torrent/remove-tracker"
@@ -1790,6 +1826,130 @@ fn handle_set_peer_limit(
     })
 }
 
+fn parse_ratio_f64(form: &[(String, String)], key: &str, min: f64, max: f64, default: f64) -> Result<f64, String> {
+    let Some(raw) = query_value(form, key) else {
+        return Ok(default);
+    };
+    let value = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("invalid {key}"))?;
+    if !value.is_finite() || value < min || value > max {
+        return Err(format!("{key} must be between {min} and {max}"));
+    }
+    Ok(value)
+}
+
+fn parse_ratio_u64(form: &[(String, String)], key: &str, max: u64, default: u64) -> Result<u64, String> {
+    let Some(raw) = query_value(form, key) else {
+        return Ok(default);
+    };
+    let value = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid {key}"))?;
+    if value > max {
+        return Err(format!("{key} must be <= {max}"));
+    }
+    Ok(value)
+}
+
+fn handle_set_ratio_control(
+    request: &HttpRequest,
+    state: &Arc<Mutex<UiState>>,
+    cmd_tx: &Option<mpsc::Sender<UiCommand>>,
+) -> Result<(), String> {
+    let form = form_pairs(request);
+    let current = {
+        let guard = lock_state(state);
+        let mut cfg = crate::ratio_control::RatioControlConfig::default();
+        if !guard.ratio_mode.is_empty() {
+            if let Ok(m) = crate::ratio_control::RatioMode::parse(&guard.ratio_mode) {
+                cfg.mode = m;
+            }
+        }
+        if !guard.ratio_left_mode.is_empty() {
+            if let Ok(l) = crate::ratio_control::LeftMode::parse(&guard.ratio_left_mode) {
+                cfg.left_mode = l;
+            }
+        }
+        if !guard.client_emulation.is_empty() {
+            if let Ok(c) = crate::ratio_control::ClientEmulation::parse(&guard.client_emulation) {
+                cfg.client_emulation = c;
+            }
+        }
+        cfg.suppress_completed = guard.ratio_suppress_completed;
+        cfg.dry_run = guard.ratio_dry_run;
+        if guard.ratio_up_multiplier > 0.0 || guard.ratio_down_multiplier > 0.0 || guard.ratio_down_to_up_multiplier > 0.0 {
+            cfg.up_multiplier = guard.ratio_up_multiplier;
+            cfg.down_multiplier = guard.ratio_down_multiplier;
+            cfg.down_to_up_multiplier = guard.ratio_down_to_up_multiplier;
+        }
+        cfg.sim_up_min_kbps = guard.ratio_sim_up_min_kbps;
+        cfg.sim_up_max_kbps = guard.ratio_sim_up_max_kbps;
+        cfg.target_ratio = guard.ratio_target_ratio;
+        cfg.require_peers = guard.ratio_require_peers;
+        cfg
+    };
+
+    let mut next = current;
+    if let Some(mode) = query_value(&form, "mode") {
+        next.mode = crate::ratio_control::RatioMode::parse(mode)?;
+    }
+    if let Some(left_mode) = query_value(&form, "left_mode") {
+        next.left_mode = crate::ratio_control::LeftMode::parse(left_mode)?;
+    }
+    if let Some(client) = query_value(&form, "client_emulation") {
+        next.client_emulation = crate::ratio_control::ClientEmulation::parse(client)?;
+    }
+    if let Some(v) = query_value(&form, "suppress_completed") {
+        next.suppress_completed = parse_bool(v);
+    }
+    if let Some(v) = query_value(&form, "dry_run") {
+        next.dry_run = parse_bool(v);
+    }
+    if let Some(v) = query_value(&form, "require_peers") {
+        next.require_peers = parse_bool(v);
+    }
+    next.up_multiplier = parse_ratio_f64(&form, "up_multiplier", 0.0, 1000.0, next.up_multiplier)?;
+    next.down_multiplier = parse_ratio_f64(&form, "down_multiplier", 0.0, 1000.0, next.down_multiplier)?;
+    next.down_to_up_multiplier = parse_ratio_f64(
+        &form,
+        "down_to_up_multiplier",
+        0.0,
+        1000.0,
+        next.down_to_up_multiplier,
+    )?;
+    next.sim_up_min_kbps = parse_ratio_u64(&form, "sim_up_min_kbps", 1_000_000, next.sim_up_min_kbps)?;
+    next.sim_up_max_kbps = parse_ratio_u64(&form, "sim_up_max_kbps", 1_000_000, next.sim_up_max_kbps)?;
+    next.target_ratio = parse_ratio_f64(&form, "target_ratio", 0.0, 1000.0, next.target_ratio)?;
+    next.sanitize();
+
+    dispatch_command_ok(cmd_tx, |reply| UiCommand::SetRatioControl {
+        config: next,
+        reply,
+    })
+}
+
+fn handle_set_torrent_ratio_mode(
+    request: &HttpRequest,
+    cmd_tx: &Option<mpsc::Sender<UiCommand>>,
+) -> Result<(), String> {
+    let form = form_pairs(request);
+    let torrent_id = torrent_id(&form)?;
+    let mode_raw = query_value(&form, "mode").unwrap_or("inherit").trim();
+    let mode = if mode_raw.is_empty() || mode_raw.eq_ignore_ascii_case("inherit") {
+        None
+    } else {
+        Some(crate::ratio_control::RatioMode::parse(mode_raw)?)
+    };
+    dispatch_command_ok(cmd_tx, |reply| UiCommand::SetTorrentRatioMode {
+        torrent_id,
+        mode,
+        reply,
+    })
+}
+
 fn handle_set_label(
     request: &HttpRequest,
     state: &Arc<Mutex<UiState>>,
@@ -2537,7 +2697,52 @@ fn push_session_fields(json: &mut JsonObject<'_>, state: &UiState) {
         .num("peer_disconnected", state.peer_disconnected)
         .float("disk_read_ms_avg", state.disk_read_ms_avg, 3)
         .float("disk_write_ms_avg", state.disk_write_ms_avg, 3)
-        .str("proxy_label", &state.proxy_label);
+        .str("proxy_label", &state.proxy_label)
+        .str(
+            "ratio_mode",
+            if state.ratio_mode.is_empty() {
+                "normal"
+            } else {
+                &state.ratio_mode
+            },
+        )
+        .str(
+            "ratio_left_mode",
+            if state.ratio_left_mode.is_empty() {
+                "real"
+            } else {
+                &state.ratio_left_mode
+            },
+        )
+        .num("ratio_suppress_completed", state.ratio_suppress_completed)
+        .num("ratio_dry_run", state.ratio_dry_run)
+        .float("ratio_up_multiplier", state.ratio_up_multiplier, 2)
+        .float("ratio_down_multiplier", state.ratio_down_multiplier, 2)
+        .float(
+            "ratio_down_to_up_multiplier",
+            state.ratio_down_to_up_multiplier,
+            2,
+        )
+        .num("ratio_sim_up_min_kbps", state.ratio_sim_up_min_kbps)
+        .num("ratio_sim_up_max_kbps", state.ratio_sim_up_max_kbps)
+        .float("ratio_target_ratio", state.ratio_target_ratio, 2)
+        .num("ratio_require_peers", state.ratio_require_peers)
+        .str(
+            "client_emulation",
+            if state.client_emulation.is_empty() {
+                "rustorrent"
+            } else {
+                &state.client_emulation
+            },
+        )
+        .num(
+            "session_reported_downloaded_bytes",
+            state.session_reported_downloaded_bytes,
+        )
+        .num(
+            "session_reported_uploaded_bytes",
+            state.session_reported_uploaded_bytes,
+        );
     for (key, values) in [
         ("download_history_bps", &state.download_history_bps),
         ("upload_history_bps", &state.upload_history_bps),
@@ -2622,6 +2827,24 @@ fn push_torrent_json(out: &mut String, torrent: &UiTorrent, with_files: bool) {
         .str("last_error", &torrent.last_error)
         .str("label", &torrent.label)
         .num("meta_version", torrent.meta_version)
+        .num("reported_downloaded_bytes", torrent.reported_downloaded_bytes)
+        .num("reported_uploaded_bytes", torrent.reported_uploaded_bytes)
+        .float(
+            "reported_ratio",
+            ratio_value(
+                torrent.reported_uploaded_bytes,
+                torrent.reported_downloaded_bytes,
+            ),
+            3,
+        )
+        .str(
+            "ratio_mode_override",
+            if torrent.ratio_mode_override.is_empty() {
+                "inherit"
+            } else {
+                &torrent.ratio_mode_override
+            },
+        )
         .num("file_count", torrent.files.len())
         .num("files_rev", files_rev(&torrent.files));
     let trackers = json.key("trackers");
@@ -3499,5 +3722,64 @@ mod tests {
             assert!(json.contains(field), "missing {field} in {json}");
         }
         assert_eq!(json.matches('{').count(), json.matches('}').count());
+    }
+
+    #[test]
+    fn ratio_control_endpoints_dispatch_and_return_log() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
+        let worker = thread::spawn(move || {
+            match cmd_rx.recv().unwrap() {
+                UiCommand::SetRatioControl { config, reply } => {
+                    assert_eq!(config.mode, crate::ratio_control::RatioMode::Multiplier);
+                    assert_eq!(config.left_mode, crate::ratio_control::LeftMode::Zero);
+                    assert_eq!(
+                        config.client_emulation,
+                        crate::ratio_control::ClientEmulation::QBittorrent5
+                    );
+                    assert_eq!(config.up_multiplier, 2.5);
+                    let _ = reply.send(Ok(UiCommandSuccess::Ok));
+                }
+                _ => panic!("expected SetRatioControl"),
+            }
+            match cmd_rx.recv().unwrap() {
+                UiCommand::SetTorrentRatioMode {
+                    torrent_id,
+                    mode,
+                    reply,
+                } => {
+                    assert_eq!(torrent_id, 42);
+                    assert_eq!(mode, Some(crate::ratio_control::RatioMode::GhostLeech));
+                    let _ = reply.send(Ok(UiCommandSuccess::Ok));
+                }
+                _ => panic!("expected SetTorrentRatioMode"),
+            }
+        });
+
+        let host = "127.0.0.1:19010";
+        let body1 = "mode=multiplier&left_mode=zero&client_emulation=qbittorrent_5&up_multiplier=2.5";
+        let req1 = format!(
+            "POST /settings/ratio-control HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Rustorrent-Token: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body1}",
+            api_token(),
+            body1.len()
+        );
+        let resp1 = run_single_request(req1.as_bytes(), Some(cmd_tx.clone()));
+        assert!(resp1.starts_with("HTTP/1.1 200 OK"), "{resp1}");
+
+        let body2 = "id=42&mode=ghost_leech";
+        let req2 = format!(
+            "POST /torrent/ratio-control HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Rustorrent-Token: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body2}",
+            api_token(),
+            body2.len()
+        );
+        let resp2 = run_single_request(req2.as_bytes(), Some(cmd_tx));
+        assert!(resp2.starts_with("HTTP/1.1 200 OK"), "{resp2}");
+        worker.join().unwrap();
+
+        let log_resp = run_single_request(
+            b"GET /ratio-control/log HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            None,
+        );
+        assert!(log_resp.starts_with("HTTP/1.1 200 OK"), "{log_resp}");
+        assert!(body(&log_resp).starts_with("{\"entries\":["));
     }
 }

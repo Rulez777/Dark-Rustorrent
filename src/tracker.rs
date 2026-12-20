@@ -19,6 +19,7 @@ pub struct TrackerResponse {
     pub external_ip: Option<std::net::IpAddr>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn announce_with_private_until(
     announce_url: &str,
@@ -32,6 +33,39 @@ pub(crate) fn announce_with_private_until(
     numwant: u32,
     private: bool,
     proxy: Option<&ProxyConfig>,
+    deadline: Instant,
+) -> Result<TrackerResponse, String> {
+    announce_with_private_and_ua_until(
+        announce_url,
+        info_hash,
+        peer_id,
+        port,
+        uploaded,
+        downloaded,
+        left,
+        event,
+        numwant,
+        private,
+        proxy,
+        None,
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn announce_with_private_and_ua_until(
+    announce_url: &str,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    port: u16,
+    uploaded: u64,
+    downloaded: u64,
+    left: u64,
+    event: Option<&str>,
+    numwant: u32,
+    private: bool,
+    proxy: Option<&ProxyConfig>,
+    user_agent: Option<&str>,
     deadline: Instant,
 ) -> Result<TrackerResponse, String> {
     let mut query = build_query(
@@ -49,7 +83,14 @@ pub(crate) fn announce_with_private_until(
     // Self-hosted and LAN trackers are normal, and UDP trackers already reach
     // them. Through a proxy, local names would resolve on the proxy host, so
     // only public targets are sent there.
-    announce_query(announce_url, &query, proxy, deadline, proxy.is_some())
+    announce_query(
+        announce_url,
+        &query,
+        proxy,
+        user_agent,
+        deadline,
+        proxy.is_some(),
+    )
 }
 
 #[cfg(test)]
@@ -75,13 +116,14 @@ pub(crate) fn announce_local_test(
         true,
     );
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    announce_query(announce_url, &query, None, deadline, false)
+    announce_query(announce_url, &query, None, None, deadline, false)
 }
 
 fn announce_query(
     announce_url: &str,
     query: &str,
     proxy: Option<&ProxyConfig>,
+    user_agent: Option<&str>,
     deadline: Instant,
     require_public_target: bool,
 ) -> Result<TrackerResponse, String> {
@@ -89,12 +131,13 @@ fn announce_query(
     let base = announce_url.split('#').next().unwrap_or(announce_url);
     let separator = if base.contains('?') { '&' } else { '?' };
     let url = format!("{base}{separator}{query}");
-    let body = crate::http::get_tracker(
+    let body = crate::http::get_tracker_with_user_agent(
         &url,
         MAX_TRACKER_RESPONSE_BYTES,
         deadline,
         proxy,
         require_public_target,
+        user_agent,
     )?;
     parse_tracker_body(&body)
 }
@@ -157,7 +200,7 @@ fn percent_encode_into(out: &mut String, bytes: &[u8]) {
 }
 
 fn parse_tracker_body(body: &[u8]) -> Result<TrackerResponse, String> {
-    let value = bencode::parse(body).map_err(|err| format!("tracker bencode: {err}"))?;
+    let value = bencode::parse_lenient(body).map_err(|err| format!("tracker bencode: {err}"))?;
     let Value::Dict(dict) = value else {
         return Err("invalid tracker response".to_string());
     };

@@ -1040,6 +1040,16 @@ pub fn info_lines(t: &Json) -> Vec<String> {
             t.n("ratio")
         ),
         format!(
+            "Tracker   reported down {}  reported up {}  mode {}",
+            fmt_bytes(t.u("reported_downloaded_bytes")),
+            fmt_bytes(t.u("reported_uploaded_bytes")),
+            if t.s("ratio_mode_override").is_empty() {
+                "inherit"
+            } else {
+                t.s("ratio_mode_override")
+            }
+        ),
+        format!(
             "Peers     {} connected, {} known, {} interested",
             t.u("active_peers"),
             t.u("tracker_peers"),
@@ -1118,6 +1128,13 @@ pub fn session_lines(s: &Json) -> Vec<String> {
             "Session      downloaded {}  uploaded {}",
             fmt_bytes(s.u("session_downloaded_bytes")),
             fmt_bytes(s.u("session_uploaded_bytes"))
+        ),
+        format!(
+            "Tracker      reported down {}  reported up {}  mode={} client={}",
+            fmt_bytes(s.u("session_reported_downloaded_bytes")),
+            fmt_bytes(s.u("session_reported_uploaded_bytes")),
+            if s.s("ratio_mode").is_empty() { "swap" } else { s.s("ratio_mode") },
+            if s.s("client_emulation").is_empty() { "rustorrent" } else { s.s("client_emulation") }
         ),
         format!(
             "Seed ratio   {}",

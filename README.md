@@ -1,3 +1,13 @@
+# Dark Rustorrent
+
+A Windows-focused fork of [Rustorrent](https://github.com/josusanmartin/rustorrent) with per-torrent reporting controls, sparse file support and clearer errors when adding files or magnet links.
+
+The default settings use **Normal** mode with **Dry Run** enabled. Trackers receive real transfer statistics. Saved settings and explicit overrides take precedence. Changing reported statistics may violate tracker rules.
+
+Build this fork from source using the [Windows build instructions](windows/README.md). The release links and CI badge in the original documentation below refer to upstream Rustorrent.
+
+---
+
 <div align="center">
 
 <img src="docs/assets/logo.svg" width="112" height="112" alt="Rustorrent logo">

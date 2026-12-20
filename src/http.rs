@@ -122,6 +122,7 @@ struct Request<'a> {
     policy: AddressPolicy,
     same_origin: bool,
     proxy: Option<&'a ProxyConfig>,
+    user_agent: Option<&'a str>,
 }
 
 impl<'a> Request<'a> {
@@ -133,6 +134,7 @@ impl<'a> Request<'a> {
             policy: AddressPolicy::PublicOnly,
             same_origin: false,
             proxy: None,
+            user_agent: None,
         }
     }
 }
@@ -235,12 +237,24 @@ pub(crate) fn get_public_until(
 
 /// Tracker announce: optionally tunnelled through a proxy, which then
 /// resolves the tracker's name itself.
+#[allow(dead_code)]
 pub(crate) fn get_tracker(
     url: &str,
     max_bytes: usize,
     deadline: Instant,
     proxy: Option<&ProxyConfig>,
     public_only: bool,
+) -> Result<Vec<u8>, String> {
+    get_tracker_with_user_agent(url, max_bytes, deadline, proxy, public_only, None)
+}
+
+pub(crate) fn get_tracker_with_user_agent(
+    url: &str,
+    max_bytes: usize,
+    deadline: Instant,
+    proxy: Option<&ProxyConfig>,
+    public_only: bool,
+    user_agent: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let request = Request {
         policy: if public_only {
@@ -249,6 +263,7 @@ pub(crate) fn get_tracker(
             AddressPolicy::Any
         },
         proxy,
+        user_agent,
         ..Request::public(max_bytes, RequestBudget::new(deadline, None))
     };
     get(url, &request)
@@ -322,8 +337,12 @@ fn request_once(
     validate_headers(request.headers)?;
     let budget = request.budget;
     let mut stream = connect_stream(parsed, request)?;
+    let ua = request
+        .user_agent
+        .filter(|value| !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0))
+        .unwrap_or("rustorrent/0.1");
     let mut head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rustorrent/0.1\r\nConnection: close\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {ua}\r\nConnection: close\r\n",
         parsed.path,
         format_authority(parsed)
     );

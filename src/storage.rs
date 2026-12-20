@@ -307,6 +307,14 @@ impl Storage {
                 })?;
             }
         }
+        #[cfg(windows)]
+        if !options.preallocate {
+            for entry in &entries {
+                if entry.length > 64 * 1024 {
+                    let _ = crate::windows_fs::set_sparse(&entry.file);
+                }
+            }
+        }
 
         Ok(Self {
             entries,
@@ -438,6 +446,11 @@ impl Storage {
             }
         }
         Ok(())
+    }
+
+    /// Flush in-memory write cache to OS handles without running fsync on every dirty file.
+    pub fn flush_cache_only(&mut self) -> Result<(), Error> {
+        self.flush_cache()
     }
 
     /// Persist all queued writes and report any write or sync failure.

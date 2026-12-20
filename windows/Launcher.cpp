@@ -27,6 +27,7 @@ namespace {
 constexpr wchar_t WindowClass[] = L"Rustorrent.Desktop.Window";
 constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT QuitMessage = WM_APP + 2;
+constexpr ULONG_PTR CopyOpenInputMagic = 0x52544F50;
 enum : UINT { Add = 100, Downloads, Reload, Settings, Hide, Show, Exit, About };
 
 struct Handle {
@@ -148,7 +149,7 @@ HINTERNET OpenProbeSession() {
 }
 
 // A response from some other loopback service must never enter the embedded view.
-bool ProvesOwnership(HINTERNET session, unsigned short port, const std::wstring& secret) {
+bool ProvesOwnership(HINTERNET session, unsigned short port, const std::wstring& secret, std::wstring& apiToken) {
     HttpHandle connection{WinHttpConnect(session, L"127.0.0.1", port, 0)};
     if (!connection.value) return false;
     HttpHandle request{WinHttpOpenRequest(connection.value, L"GET", L"/api-token",
@@ -179,7 +180,76 @@ bool ProvesOwnership(HINTERNET session, unsigned short port, const std::wstring&
         body.compare(prefix.size() + 32, suffix.size(), suffix) != 0) return false;
     for (size_t i = prefix.size(); i < prefix.size() + 32; ++i)
         if (!isxdigit(static_cast<unsigned char>(body[i]))) return false;
+    apiToken = Wide(body.substr(prefix.size(), 32));
     return true;
+}
+
+std::string UrlEncode(const std::string& value) {
+    static constexpr char Hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(value.size());
+    for (unsigned char c : value) {
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(Hex[c >> 4]);
+            out.push_back(Hex[c & 15]);
+        }
+    }
+    return out;
+}
+
+bool StartsWithMagnet(const std::wstring& value) {
+    return value.size() >= 7 && _wcsnicmp(value.c_str(), L"magnet:", 7) == 0;
+}
+
+std::wstring PostToLocalApi(unsigned short port, const std::wstring& apiToken, const std::wstring& pathAndQuery,
+                    const std::wstring& contentType, const void* body, DWORD bodySize) {
+    HttpHandle session{OpenProbeSession()};
+    if (!session.value) return L"Cannot initialize the local connection.";
+    WinHttpSetTimeouts(session.value, 1000, 1000, 10000, 10000);
+    HttpHandle connection{WinHttpConnect(session.value, L"127.0.0.1", port, 0)};
+    if (!connection.value) return L"Cannot connect to the download engine.";
+    HttpHandle request{WinHttpOpenRequest(connection.value, L"POST", pathAndQuery.c_str(),
+                                          nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0)};
+    if (!request.value) return L"Cannot create the add request.";
+    std::wstring headers = L"Origin: http://127.0.0.1:" + std::to_wstring(port) +
+                           L"\r\nX-Rustorrent-Token: " + apiToken +
+                           L"\r\nContent-Type: " + contentType + L"\r\n";
+    if (!WinHttpSendRequest(request.value, headers.c_str(), static_cast<DWORD>(headers.size()),
+                           const_cast<void*>(body), bodySize, bodySize, 0) ||
+        !WinHttpReceiveResponse(request.value, nullptr)) {
+        return L"No response from the engine. Check the torrent list before retrying.";
+    }
+    DWORD status = 0, length = sizeof(status);
+    if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &length, WINHTTP_NO_HEADER_INDEX))
+        return L"Cannot read the engine response.";
+    if (status < 200 || status >= 300)
+        return L"The engine rejected the request (HTTP " + std::to_wstring(status) + L").";
+    return {};
+}
+
+std::wstring DispatchInputToApi(unsigned short port, const std::wstring& apiToken,
+                        const fs::path& downloads, const std::wstring& input) {
+    if (input.empty() || apiToken.empty()) return L"Missing input or local authorization.";
+    const std::string encodedDir = UrlEncode(Utf8(downloads.wstring()));
+    if (StartsWithMagnet(input)) {
+        const std::string body = "dir=" + encodedDir + "&magnet=" + UrlEncode(Utf8(input));
+        return PostToLocalApi(port, apiToken, L"/add-magnet", L"application/x-www-form-urlencoded",
+                       body.data(), static_cast<DWORD>(body.size()));
+    }
+    std::ifstream file(fs::path(input), std::ios::binary | std::ios::ate);
+    if (!file) return L"Cannot open the torrent file.";
+    const std::streamoff size = file.tellg();
+    if (size <= 0 || size > 32 * 1024 * 1024) return L"The torrent file is empty, unreadable or larger than 32 MiB.";
+    std::vector<char> bytes(static_cast<size_t>(size));
+    file.seekg(0);
+    if (!file.read(bytes.data(), size)) return L"Cannot read the torrent file.";
+    const std::wstring path = L"/add-torrent?dir=" + Wide(encodedDir);
+    return PostToLocalApi(port, apiToken, path, L"application/x-bittorrent",
+                   bytes.data(), static_cast<DWORD>(bytes.size()));
 }
 
 struct App {
@@ -193,7 +263,8 @@ struct App {
     std::atomic<bool> closing{false};
     std::atomic<int> ready{0};
     fs::path data, downloads, executable;
-    std::wstring origin, secret;
+    std::wstring origin, secret, apiToken;
+    std::vector<std::wstring> pendingInputs;
     unsigned short port = 0;
     ULONGLONG started = 0, closingAt = 0;
     bool navigating = false, loaded = false, smoke = false, testWindow = false, failed = false;
@@ -301,7 +372,7 @@ struct App {
             HttpHandle session{OpenProbeSession()};
             for (int attempt = 0; session.value && attempt < 100 && !closing; ++attempt) {
                 if (WaitForSingleObject(backend.value, 0) == WAIT_OBJECT_0) break;
-                if (ProvesOwnership(session.value, port, secret)) { ready = 1; return; }
+                if (ProvesOwnership(session.value, port, secret, apiToken)) { ready = 1; return; }
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
             }
             ready = -1;
@@ -458,6 +529,26 @@ struct App {
             navigating = true;
             view->Navigate((origin + L"/").c_str());
         }
+        if (ready == 1 && !pendingInputs.empty()) {
+            std::vector<std::wstring> batch;
+            batch.swap(pendingInputs);
+            const unsigned short enginePort = port;
+            const std::wstring token = apiToken;
+            const fs::path dl = downloads;
+            std::thread([enginePort, token, dl, batch = std::move(batch)]() {
+                for (const auto& item : batch) {
+                    try {
+                        auto error = DispatchInputToApi(enginePort, token, dl, item);
+                        if (!error.empty()) {
+                            const auto label = StartsWithMagnet(item) ? std::wstring(L"Magnet link") : fs::path(item).filename().wstring();
+                            MessageBoxW(nullptr, (label + L"\n" + error).c_str(), L"Rustorrent - Add failed", MB_OK | MB_ICONERROR);
+                        }
+                    } catch (const std::exception&) {
+                        MessageBoxW(nullptr, L"Cannot process the selected input.", L"Rustorrent", MB_OK | MB_ICONERROR);
+                    }
+                }
+            }).detach();
+        }
         if (smoke && loaded) SmokeCheck();
     }
 
@@ -534,6 +625,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     }
     case WM_SETFOCUS: if (app->controller) app->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); return 0;
     case WM_COMMAND: app->Command(LOWORD(wparam)); return 0;
+    case WM_COPYDATA: {
+        const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+        if (cds && cds->dwData == CopyOpenInputMagic && cds->lpData && cds->cbData > 0 && cds->cbData < 65536) {
+            const std::string utf8(static_cast<const char*>(cds->lpData), cds->cbData);
+            app->pendingInputs.push_back(Wide(utf8));
+            app->ShowWindowAgain();
+            return TRUE;
+        }
+        return FALSE;
+    }
     case WM_TIMER: app->Tick(); return 0;
     case WM_CLOSE: case QuitMessage: app->BeginQuit(); return 0;
     case WM_QUERYENDSESSION: if (app->shutdown.value) SetEvent(app->shutdown.value); return TRUE;
@@ -592,7 +693,11 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
             app.testWindow = count == 3 && wcscmp(arguments[1], L"--test-window") == 0;
             app.data = (app.smoke || app.testWindow) ? fs::absolute(arguments[2]) : KnownFolder(FOLDERID_LocalAppData) / L"Rustorrent";
             app.downloads = (app.smoke || app.testWindow) ? app.data / L"Downloads" : KnownFolder(FOLDERID_Downloads);
-            if (!app.smoke && !app.testWindow && count != 1) throw std::runtime_error("Start Rustorrent.exe without command-line arguments. Use rustorrent-bin.exe for CLI options.");
+            if (!app.smoke && !app.testWindow) {
+                for (int i = 1; i < count; ++i) {
+                    if (arguments[i] && arguments[i][0] != L'\0') app.pendingInputs.emplace_back(arguments[i]);
+                }
+            }
             fs::create_directories(app.data);
             fs::create_directories(app.downloads);
             if (!app.smoke && !app.testWindow) {
@@ -600,7 +705,20 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
                 if (!app.instance.value) throw std::runtime_error("Could not create the application lock.");
                 if (GetLastError() == ERROR_ALREADY_EXISTS) {
                     HWND previous = FindWindowW(WindowClass, nullptr);
-                    if (previous) { ShowWindow(previous, SW_RESTORE); SetForegroundWindow(previous); }
+                    if (previous) {
+                        for (const auto& item : app.pendingInputs) {
+                            std::string utf8 = Utf8(item);
+                            COPYDATASTRUCT cds{};
+                            cds.dwData = CopyOpenInputMagic;
+                            cds.cbData = static_cast<DWORD>(utf8.size());
+                            cds.lpData = utf8.data();
+                            DWORD_PTR accepted = 0;
+                            if (!SendMessageTimeoutW(previous, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                                     SMTO_ABORTIFHUNG, 5000, &accepted) || !accepted)
+                                MessageBoxW(nullptr, L"Could not confirm delivery to the running window.", L"Rustorrent", MB_OK | MB_ICONERROR);
+                        }
+                        ShowWindow(previous, SW_RESTORE); SetForegroundWindow(previous);
+                    }
                     else MessageBoxW(nullptr, L"Rustorrent is already starting. Please wait for its window.", L"Rustorrent", MB_OK);
                     LocalFree(arguments); WSACleanup(); CoUninitialize(); return 0;
                 }

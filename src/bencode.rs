@@ -49,6 +49,17 @@ pub fn parse(data: &[u8]) -> Result<Value, Error> {
     Ok(value)
 }
 
+/// Parses bencode without enforcing canonical dictionary key sorting.
+/// Used for third-party tracker HTTP responses that do not sort keys.
+pub fn parse_lenient(data: &[u8]) -> Result<Value, Error> {
+    let mut remaining = MAX_VALUES;
+    let (value, pos) = parse_value_with_depth_mode(data, 0, 0, &mut remaining, false)?;
+    if pos != data.len() {
+        return Err(Error::TrailingData);
+    }
+    Ok(value)
+}
+
 pub fn encode(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
     encode_into(value, &mut out);
@@ -187,6 +198,16 @@ fn parse_value_with_depth(
     depth: usize,
     remaining: &mut usize,
 ) -> Result<(Value, usize), Error> {
+    parse_value_with_depth_mode(data, pos, depth, remaining, true)
+}
+
+fn parse_value_with_depth_mode(
+    data: &[u8],
+    pos: usize,
+    depth: usize,
+    remaining: &mut usize,
+    strict_dict_order: bool,
+) -> Result<(Value, usize), Error> {
     if depth > MAX_DEPTH {
         return Err(Error::DepthLimitExceeded);
     }
@@ -206,7 +227,8 @@ fn parse_value_with_depth(
             let mut items = Vec::new();
             let mut i = pos + 1;
             while i < data.len() && data[i] != b'e' {
-                let (value, next) = parse_value_with_depth(data, i, depth + 1, remaining)?;
+                let (value, next) =
+                    parse_value_with_depth_mode(data, i, depth + 1, remaining, strict_dict_order)?;
                 items.push(value);
                 i = next;
             }
@@ -219,14 +241,22 @@ fn parse_value_with_depth(
             let mut items: Vec<(Vec<u8>, Value)> = Vec::new();
             let mut i = pos + 1;
             while i < data.len() && data[i] != b'e' {
-                let (key_value, next) = parse_value_with_depth(data, i, depth + 1, remaining)?;
+                let (key_value, next) =
+                    parse_value_with_depth_mode(data, i, depth + 1, remaining, strict_dict_order)?;
                 let Value::Bytes(key) = key_value else {
                     return Err(Error::InvalidDictKey);
                 };
-                if items.last().is_some_and(|(previous, _)| *previous >= key) {
+                if strict_dict_order && items.last().is_some_and(|(previous, _)| *previous >= key)
+                {
                     return Err(Error::InvalidDictOrder);
                 }
-                let (value, next) = parse_value_with_depth(data, next, depth + 1, remaining)?;
+                let (value, next) = parse_value_with_depth_mode(
+                    data,
+                    next,
+                    depth + 1,
+                    remaining,
+                    strict_dict_order,
+                )?;
                 items.push((key, value));
                 i = next;
             }
@@ -502,5 +532,15 @@ mod parse_tests {
                 (b"spam".to_vec(), Value::Bytes(b"eggs".to_vec()))
             ])
         );
+    }
+
+    #[test]
+    fn parse_lenient_accepts_unsorted_tracker_dict_keys() {
+        let unsorted = b"d8:intervali120e8:completei5e5:peers0:e";
+        assert_eq!(parse(unsorted), Err(Error::InvalidDictOrder));
+        let Value::Dict(items) = parse_lenient(unsorted).unwrap() else {
+            panic!("expected dict");
+        };
+        assert_eq!(items.len(), 3);
     }
 }

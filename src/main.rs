@@ -17,6 +17,7 @@ mod peer;
 mod peer_stream;
 mod piece;
 mod proxy;
+mod ratio_control;
 mod remote;
 mod rss;
 mod search;
@@ -437,6 +438,37 @@ static LOG_LOCK: Mutex<()> = Mutex::new(());
 static LOG_FILE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 static SESSION_DOWNLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SESSION_UPLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
+static SESSION_REPORTED_DOWNLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
+static SESSION_REPORTED_UPLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
+static RATIO_CONTROL: OnceLock<Mutex<ratio_control::RatioControlConfig>> = OnceLock::new();
+
+fn ratio_control_store() -> &'static Mutex<ratio_control::RatioControlConfig> {
+    RATIO_CONTROL.get_or_init(|| Mutex::new(ratio_control::RatioControlConfig::default()))
+}
+
+fn ratio_control_config() -> ratio_control::RatioControlConfig {
+    lock_or_recover(ratio_control_store()).clone()
+}
+
+fn set_ratio_control_config(mut cfg: ratio_control::RatioControlConfig) {
+    cfg.sanitize();
+    *lock_or_recover(ratio_control_store()) = cfg;
+}
+
+fn sync_ratio_ui(state: &mut ui::UiState, cfg: &ratio_control::RatioControlConfig) {
+    state.ratio_mode = cfg.mode.as_str().to_string();
+    state.ratio_left_mode = cfg.left_mode.as_str().to_string();
+    state.ratio_suppress_completed = cfg.suppress_completed;
+    state.ratio_dry_run = cfg.dry_run;
+    state.ratio_up_multiplier = cfg.up_multiplier;
+    state.ratio_down_multiplier = cfg.down_multiplier;
+    state.ratio_down_to_up_multiplier = cfg.down_to_up_multiplier;
+    state.ratio_sim_up_min_kbps = cfg.sim_up_min_kbps;
+    state.ratio_sim_up_max_kbps = cfg.sim_up_max_kbps;
+    state.ratio_target_ratio = cfg.target_ratio;
+    state.ratio_require_peers = cfg.require_peers;
+    state.client_emulation = cfg.client_emulation.as_str().to_string();
+}
 static ATOMIC_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PEER_CONNECTED: AtomicU64 = AtomicU64::new(0);
 static PEER_DISCONNECTED: AtomicU64 = AtomicU64::new(0);
@@ -920,6 +952,7 @@ struct TorrentContext {
     throttle_group: Arc<Mutex<Option<String>>>,
     ratio_group: Arc<Mutex<Option<String>>>,
     file_renames: Arc<Mutex<HashMap<usize, String>>>,
+    ratio_ledger: Arc<Mutex<ratio_control::TorrentRatioLedger>>,
     /// Summary of the shared piece state, published by the torrent loop and by
     /// peers that complete a piece, so peer loops need not scan every piece.
     piece_complete: AtomicBool,
@@ -1289,6 +1322,20 @@ seeding:
   --max-seed-time <minutes>   stop seeding after this long (0 = never)
   --super-seed                super-seed completed transfers
   --ratio-group <name:ratio:stop|pause|none>
+
+ratio & tracker control:
+  --ratio-mode <swap|normal|ghost_leech|multiplier|virtual_seed>
+                              tracker stats mode (default: normal)
+  --left-mode <real|zero|full>
+                              reported remaining bytes mode (default: real)
+  --up-multiplier <x>         upload multiplier (multiplier/virtual_seed)
+  --down-multiplier <x>       download multiplier (multiplier/virtual_seed)
+  --down-to-up-multiplier <x> downloaded-to-uploaded multiplier (multiplier)
+  --sim-up-kbps <min-max>     virtual upload range in KiB/s (virtual_seed)
+  --target-ratio <ratio>      virtual upload stop ratio cap (0 = unlimited)
+  --client-emulation <name>   rustorrent|qbittorrent_5|qbittorrent_4|transmission_4|deluge_2|utorrent_3|rtorrent
+  --suppress-completed        do not send event=completed to trackers
+  --ratio-dry-run             log simulated values while sending real stats
 
 bandwidth (bytes/s, k/m/g suffixes, 0 = unlimited):
   --download-rate <rate>  --upload-rate <rate>
@@ -2781,7 +2828,7 @@ fn validate_state_directory_metadata(path: &Path, metadata: &fs::Metadata) -> Re
     Ok(())
 }
 
-fn read_file_limited(path: &Path, limit: usize, no_follow: bool) -> io::Result<Vec<u8>> {
+pub(crate) fn read_file_limited(path: &Path, limit: usize, no_follow: bool) -> io::Result<Vec<u8>> {
     #[cfg(any(unix, windows))]
     if state_dir::is_state_file_path(path) {
         return state_dir::read_limited(path, limit);
@@ -2987,6 +3034,19 @@ fn run() -> Result<(), String> {
         None
     };
 
+    // Initialize ratio control: saved config (if any) over safe defaults,
+    // then explicit CLI / env / --config overrides on top.
+    let mut initial_ratio = ratio_control::load_saved_config(&args.download_dir).unwrap_or_default();
+    args.ratio_overrides.apply_to(&mut initial_ratio);
+    set_ratio_control_config(initial_ratio.clone());
+    log_info!(
+        "ratio control: mode={}, left={}, client={}, dry_run={}",
+        initial_ratio.mode.as_str(),
+        initial_ratio.left_mode.as_str(),
+        initial_ratio.client_emulation.as_str(),
+        initial_ratio.dry_run
+    );
+
     // Initialize seed ratio from CLI args
     if args.seed_ratio > 0.0 {
         SEED_RATIO_BITS.store(args.seed_ratio.to_bits(), Ordering::SeqCst);
@@ -3055,6 +3115,7 @@ fn run() -> Result<(), String> {
     let state = Arc::new(Mutex::new(ui::UiState::default()));
     let ui_state = Some(state.clone());
     update_ui(&ui_state, |ui| {
+        sync_ratio_ui(ui, &initial_ratio);
         ui.global_download_limit_bps = args.download_rate;
         ui.global_upload_limit_bps = args.upload_rate;
         ui.seed_ratio = args.seed_ratio;
@@ -3086,6 +3147,9 @@ fn run() -> Result<(), String> {
             .map_err(|err| format!("UI bind {addr} failed: {err}"))?;
         if args.ui {
             log_info!("ui: http://{bound}");
+            if args.open_browser {
+                open_url_in_browser(&format!("http://{bound}"));
+            }
         }
         api_addr = Some(bound);
         if let Err(err) = search::prepare(&args.download_dir) {
@@ -3846,6 +3910,32 @@ fn run_ui_command(
             log_info!("connections per transfer changed via ui: {limit}");
             update_ui(ui_state, |state| state.peer_profile_torrent_limit = limit);
             (Some("connections per transfer"), result, reply)
+        }
+        Command::SetRatioControl { mut config, reply } => {
+            config.sanitize();
+            if let Err(error) = ratio_control::save_config(&args.download_dir, &config) {
+                return (Some("ratio control"), Err(error), reply);
+            }
+            set_ratio_control_config(config.clone());
+            log_info!(
+                "ratio control updated via ui: mode={}, left={}, client={}, dry_run={}",
+                config.mode.as_str(),
+                config.left_mode.as_str(),
+                config.client_emulation.as_str(),
+                config.dry_run
+            );
+            update_ui(ui_state, |state| {
+                sync_ratio_ui(state, &config);
+            });
+            (Some("ratio control"), Ok(()), reply)
+        }
+        Command::SetTorrentRatioMode {
+            torrent_id,
+            mode,
+            reply,
+        } => {
+            let result = set_torrent_ratio_mode(registry, ui_state, torrent_id, mode);
+            (Some("torrent ratio mode"), result, reply)
         }
         Command::SetLabel {
             torrent_id,
@@ -4629,6 +4719,25 @@ fn run_torrent_once(
             .unwrap_or(0),
     );
     let resume_uploaded = resume_data.as_ref().map(|data| data.uploaded).unwrap_or(0);
+    let ratio_ledger = Arc::new(Mutex::new(match resume_data.as_ref() {
+        Some(data) if data.has_ratio_ledger => ratio_control::TorrentRatioLedger::new(
+            data.rep_base_down,
+            data.rep_base_up,
+            data.rep_down,
+            data.rep_up,
+            data.rep_virt_up,
+            data.ratio_mode,
+        ),
+        Some(data) => ratio_control::TorrentRatioLedger::new(
+            resume_downloaded,
+            resume_uploaded,
+            resume_downloaded,
+            resume_uploaded,
+            0,
+            data.ratio_mode,
+        ),
+        None => ratio_control::TorrentRatioLedger::new(0, 0, 0, 0, 0, None),
+    }));
     let torrent_down = Arc::new(RateLimiter::new(args.torrent_download_rate));
     let torrent_up = Arc::new(RateLimiter::new(args.torrent_upload_rate));
     let limits = TransferLimits {
@@ -4732,6 +4841,16 @@ fn run_torrent_once(
         request.preallocate
     );
 
+    let initial_ratio_snapshot = {
+        let l = lock_or_recover(&ratio_ledger);
+        (
+            l.reported_down,
+            l.reported_up,
+            l.mode_override
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default(),
+        )
+    };
     let paused = torrent_paused(&paused_flag);
     update_ui(ui_state, |state| {
         state.name = name.clone();
@@ -4760,6 +4879,9 @@ fn run_torrent_once(
             torrent.completed_bytes = completed_bytes;
             torrent.downloaded_bytes = resume_downloaded;
             torrent.uploaded_bytes = resume_uploaded;
+            torrent.reported_downloaded_bytes = initial_ratio_snapshot.0;
+            torrent.reported_uploaded_bytes = initial_ratio_snapshot.1;
+            torrent.ratio_mode_override = initial_ratio_snapshot.2.clone();
             torrent.total_pieces = wanted_pieces;
             torrent.completed_pieces = completed_pieces;
             torrent.tracker_peers = 0;
@@ -4847,6 +4969,7 @@ fn run_torrent_once(
         throttle_group: Arc::new(Mutex::new(None)),
         ratio_group: Arc::new(Mutex::new(None)),
         file_renames: Arc::new(Mutex::new(initial_renames)),
+        ratio_ledger: Arc::clone(&ratio_ledger),
         piece_complete: AtomicBool::new(initial_complete),
         endgame: AtomicBool::new(false),
         peer_workers: AtomicUsize::new(0),
@@ -5031,6 +5154,34 @@ fn run_torrent_once(
                 (q.known_len(), q.len())
             };
             let active_count = active_peers.load(Ordering::SeqCst);
+            let (rep_uploaded, rep_downloaded, torrent_mode_override) = {
+                let cfg = ratio_control_config();
+                let mut ledger = lock_or_recover(&context.ratio_ledger);
+                let prev_up = ledger.reported_up;
+                let prev_down = ledger.reported_down;
+                let (next_up, next_down) = ledger.advance_stats(
+                    downloaded,
+                    uploaded,
+                    total_length,
+                    active_count,
+                    known_count,
+                    &cfg,
+                    now,
+                );
+                let d_up = next_up.saturating_sub(prev_up);
+                let d_down = next_down.saturating_sub(prev_down);
+                if d_up > 0 {
+                    SESSION_REPORTED_UPLOADED_BYTES.fetch_add(d_up, Ordering::SeqCst);
+                }
+                if d_down > 0 {
+                    SESSION_REPORTED_DOWNLOADED_BYTES.fetch_add(d_down, Ordering::SeqCst);
+                }
+                let mode_str = ledger
+                    .mode_override
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_default();
+                (next_up, next_down, mode_str)
+            };
             if active_count != buffer_peer_count {
                 piece_buffer_budgets.set_torrent_limit(torrent_piece_buffer_bytes(
                     meta.info.piece_length,
@@ -5110,30 +5261,59 @@ fn run_torrent_once(
                         None
                     };
                     log_info!("announcing to trackers...");
+                    let cfg = ratio_control_config();
+                    let payload = {
+                        let mut ledger = lock_or_recover(&context.ratio_ledger);
+                        let prev_up = ledger.reported_up;
+                        let prev_down = ledger.reported_down;
+                        let payload = ratio_control::prepare_announce(
+                            &mut ledger,
+                            &cfg,
+                            peer_id,
+                            uploaded,
+                            downloaded,
+                            left,
+                            total_length,
+                            event,
+                            active_count,
+                            known_count,
+                        );
+                        let d_up = payload.simulated_uploaded.saturating_sub(prev_up);
+                        let d_down = payload.simulated_downloaded.saturating_sub(prev_down);
+                        if d_up > 0 {
+                            SESSION_REPORTED_UPLOADED_BYTES.fetch_add(d_up, Ordering::SeqCst);
+                        }
+                        if d_down > 0 {
+                            SESSION_REPORTED_DOWNLOADED_BYTES.fetch_add(d_down, Ordering::SeqCst);
+                        }
+                        payload
+                    };
                     // The announce runs in the background; results are
                     // collected on later passes so this loop keeps updating
                     // progress and reacting to stop requests meanwhile.
-                    let (rx, pending) = spawn_tracker_announces(
+                    let (rx, pending) = spawn_tracker_announces_with_ua(
                         &trackers,
                         meta.info_hash,
-                        peer_id,
+                        payload.peer_id,
                         announce_port(args.port),
-                        uploaded,
-                        downloaded,
-                        left,
-                        event,
+                        payload.wire_uploaded,
+                        payload.wire_downloaded,
+                        payload.wire_left,
+                        payload.wire_event.as_deref(),
                         peer_settings.numwant(),
                         meta.info.private,
                         args.proxy.clone(),
+                        Some(payload.user_agent),
                         TRACKER_ANNOUNCE_BUDGET,
                     );
                     round = Some(AnnounceRound {
                         rx,
                         pending,
                         deadline: now + TRACKER_ANNOUNCE_BUDGET,
-                        completed_event: event == Some("completed"),
+                        completed_event: payload.wire_event.as_deref() == Some("completed"),
                         any_success: false,
                         last_error: None,
+                        payload,
                     });
                     started = false;
                 }
@@ -5157,6 +5337,26 @@ fn run_torrent_once(
                                 tracker_min_interval = tracker_min_interval.max(min.min(interval));
                             }
                             log_info!("tracker {label} returned {} peers", response.peers.len());
+                            ratio_control::record_announce_log(ratio_control::AnnounceLogEntry {
+                                timestamp_secs: ratio_control::now_unix_secs(),
+                                torrent_name: name.clone(),
+                                tracker_label: label.clone(),
+                                mode: current.payload.mode.as_str().to_string(),
+                                dry_run: current.payload.dry_run,
+                                wire_uploaded: current.payload.wire_uploaded,
+                                wire_downloaded: current.payload.wire_downloaded,
+                                wire_left: current.payload.wire_left,
+                                sim_uploaded: current.payload.simulated_uploaded,
+                                sim_downloaded: current.payload.simulated_downloaded,
+                                event: current
+                                    .payload
+                                    .wire_event
+                                    .clone()
+                                    .unwrap_or_else(|| "regular".to_string()),
+                                client: current.payload.user_agent.to_string(),
+                                ok: true,
+                                detail: format!("{} peers, int={}s", response.peers.len(), response.interval),
+                            });
                             if let Some(ip) = response.external_ip {
                                 update_ui(ui_state, |state| {
                                     state.tracker_external_ip = ip.to_string();
@@ -5173,6 +5373,26 @@ fn run_torrent_once(
                             entry.1 = now;
                             let err = format!("{label}: {err}");
                             log_warn!("tracker error: {err}");
+                            ratio_control::record_announce_log(ratio_control::AnnounceLogEntry {
+                                timestamp_secs: ratio_control::now_unix_secs(),
+                                torrent_name: name.clone(),
+                                tracker_label: label,
+                                mode: current.payload.mode.as_str().to_string(),
+                                dry_run: current.payload.dry_run,
+                                wire_uploaded: current.payload.wire_uploaded,
+                                wire_downloaded: current.payload.wire_downloaded,
+                                wire_left: current.payload.wire_left,
+                                sim_uploaded: current.payload.simulated_uploaded,
+                                sim_downloaded: current.payload.simulated_downloaded,
+                                event: current
+                                    .payload
+                                    .wire_event
+                                    .clone()
+                                    .unwrap_or_else(|| "regular".to_string()),
+                                client: current.payload.user_agent.to_string(),
+                                ok: false,
+                                detail: err.clone(),
+                            });
                             announce_error = Some(err.clone());
                             current.last_error = Some(err);
                         }
@@ -5242,6 +5462,9 @@ fn run_torrent_once(
                     torrent.status = torrent_status.to_string();
                     torrent.downloaded_bytes = downloaded;
                     torrent.uploaded_bytes = uploaded;
+                    torrent.reported_downloaded_bytes = rep_downloaded;
+                    torrent.reported_uploaded_bytes = rep_uploaded;
+                    torrent.ratio_mode_override = torrent_mode_override;
                     torrent.download_rate_bps = shown_down_rate;
                     torrent.upload_rate_bps = shown_up_rate;
                     torrent.eta_secs = shown_eta_secs;
@@ -5295,21 +5518,68 @@ fn run_torrent_once(
             let uploaded = uploaded.load(Ordering::SeqCst);
             let left = total_length.saturating_sub(completed_bytes);
             let stop_numwant = peer_settings.numwant();
+            let cfg = ratio_control_config();
+            let stop_payload = {
+                let mut ledger = lock_or_recover(&context.ratio_ledger);
+                let prev_up = ledger.reported_up;
+                let prev_down = ledger.reported_down;
+                let payload = ratio_control::prepare_announce(
+                    &mut ledger,
+                    &cfg,
+                    peer_id,
+                    uploaded,
+                    downloaded,
+                    left,
+                    total_length,
+                    Some("stopped"),
+                    0,
+                    0,
+                );
+                let d_up = payload.simulated_uploaded.saturating_sub(prev_up);
+                let d_down = payload.simulated_downloaded.saturating_sub(prev_down);
+                if d_up > 0 {
+                    SESSION_REPORTED_UPLOADED_BYTES.fetch_add(d_up, Ordering::SeqCst);
+                }
+                if d_down > 0 {
+                    SESSION_REPORTED_DOWNLOADED_BYTES.fetch_add(d_down, Ordering::SeqCst);
+                }
+                payload
+            };
             log_info!("sending tracker stopped event...");
-            let (stop_rx, mut stop_pending) = spawn_tracker_announces(
+            let (stop_rx, mut stop_pending) = spawn_tracker_announces_with_ua(
                 &stop_trackers,
                 meta.info_hash,
-                peer_id,
+                stop_payload.peer_id,
                 announce_port(args.port),
-                uploaded,
-                downloaded,
-                left,
-                Some("stopped"),
+                stop_payload.wire_uploaded,
+                stop_payload.wire_downloaded,
+                stop_payload.wire_left,
+                stop_payload.wire_event.as_deref(),
                 stop_numwant,
                 meta.info.private,
                 args.proxy.clone(),
+                Some(stop_payload.user_agent),
                 TRACKER_STOPPED_WAIT_BUDGET,
             );
+            ratio_control::record_announce_log(ratio_control::AnnounceLogEntry {
+                timestamp_secs: ratio_control::now_unix_secs(),
+                torrent_name: name.clone(),
+                tracker_label: "all trackers".to_string(),
+                mode: stop_payload.mode.as_str().to_string(),
+                dry_run: stop_payload.dry_run,
+                wire_uploaded: stop_payload.wire_uploaded,
+                wire_downloaded: stop_payload.wire_downloaded,
+                wire_left: stop_payload.wire_left,
+                sim_uploaded: stop_payload.simulated_uploaded,
+                sim_downloaded: stop_payload.simulated_downloaded,
+                event: stop_payload
+                    .wire_event
+                    .clone()
+                    .unwrap_or_else(|| "stopped".to_string()),
+                client: stop_payload.user_agent.to_string(),
+                ok: true,
+                detail: "stopped event dispatched".to_string(),
+            });
             let stop_deadline = Instant::now() + TRACKER_STOPPED_WAIT_BUDGET;
             while stop_pending > 0
                 && stop_rx
@@ -6094,10 +6364,12 @@ fn fetch_metadata_from_swarm(
             Vec::new()
         },
     };
-    let (announce_rx, mut announce_pending) = spawn_tracker_announces(
+    let ratio_cfg = ratio_control_config();
+    let emulated_peer_id = ratio_control::emulate_peer_id(peer_id, ratio_cfg.client_emulation);
+    let (announce_rx, mut announce_pending) = spawn_tracker_announces_with_ua(
         &announce_trackers,
         info_hash,
-        peer_id,
+        emulated_peer_id,
         port,
         0,
         0,
@@ -6106,6 +6378,7 @@ fn fetch_metadata_from_swarm(
         metadata_peer_limit as u32,
         false,
         connect_cfg.proxy.clone(),
+        Some(ratio_cfg.client_emulation.user_agent()),
         TRACKER_ANNOUNCE_BUDGET,
     );
     if announce_pending > 0 {
@@ -8346,9 +8619,8 @@ fn resume_worker_loop(resume_path: &Path, ctx: &TorrentContext) {
     let stop_flag = &ctx.stop_requested;
     let mut last_save: Option<Instant> = None;
     let mut last_complete: Option<bool> = None;
-    // (completed-piece log length, downloaded, uploaded) at the last save.
-    let mut saved: Option<(usize, u64, u64)> = None;
-    let mut flushed_pieces: Option<usize> = None;
+    // (completed-piece log length, downloaded, uploaded, rep_down, rep_up) at the last save.
+    let mut saved: Option<(usize, u64, u64, u64, u64)> = None;
     loop {
         let stopping = torrent_stop_requested(stop_flag);
         let complete = ctx.piece_complete.load(Ordering::Acquire);
@@ -8357,23 +8629,28 @@ fn resume_worker_loop(resume_path: &Path, ctx: &TorrentContext) {
         let due = last_save.is_none_or(|at| at.elapsed() >= RESUME_SAVE_INTERVAL);
         if due || completion_changed || requested || stopping {
             let written = lock_or_recover(&ctx.completed_log).len();
+            let (rep_down, rep_up) = {
+                let l = lock_or_recover(&ctx.ratio_ledger);
+                (l.reported_down, l.reported_up)
+            };
             let state = (
                 written,
                 ctx.downloaded.load(Ordering::SeqCst),
                 ctx.uploaded.load(Ordering::SeqCst),
+                rep_down,
+                rep_up,
             );
             if saved == Some(state) && !requested && !completion_changed {
                 last_save = Some(Instant::now());
             } else {
-                let flush = stopping || flushed_pieces != Some(written);
+                // Only run full sync_data() across all dirty files on stop or
+                // completion transition so 30s checkpoints never stall peer I/O.
+                let flush = stopping || completion_changed;
                 match save_resume_snapshot(resume_path, ctx, flush) {
                     Ok(snapshot_complete) => {
                         last_save = Some(Instant::now());
                         last_complete = Some(snapshot_complete);
                         saved = Some(state);
-                        if flush {
-                            flushed_pieces = Some(written);
-                        }
                     }
                     Err(err) => {
                         log_warn!("resume save failed: {err}");
@@ -8408,23 +8685,51 @@ fn save_resume_snapshot(
         (build_bitfield(&pieces), pieces.is_complete())
     };
     // Lock order: storage -> renames, matching the rename path.
-    let (files, renames) = {
+    // Release `ctx.storage` before scanning fs::metadata across thousands of files.
+    let (file_paths, renames) = {
         let mut storage = lock_or_recover(&ctx.storage);
         if flush {
             storage
                 .flush()
                 .map_err(|err| format!("payload flush failed: {err}"))?;
+        } else {
+            storage
+                .flush_cache_only()
+                .map_err(|err| format!("payload cache flush failed: {err}"))?;
         }
         let renames = lock_or_recover(&ctx.file_renames)
             .iter()
             .map(|(index, name)| (*index, name.clone()))
             .collect::<Vec<_>>();
-        (
-            collect_storage_file_stats(&storage, &ctx.file_spans),
-            renames,
-        )
+        let paths = (0..ctx.file_spans.len())
+            .map(|idx| storage.file_path(idx).map(Path::to_path_buf))
+            .collect::<Vec<_>>();
+        (paths, renames)
     };
-    save_resume_data(
+    let files = file_paths
+        .iter()
+        .zip(ctx.file_spans.iter())
+        .map(|(path, span)| {
+            path.as_deref()
+                .and_then(file_stat_path)
+                .unwrap_or(ResumeFileStat {
+                    length: span.length,
+                    mtime: 0,
+                })
+        })
+        .collect::<Vec<_>>();
+    let ratio_state = {
+        let l = lock_or_recover(&ctx.ratio_ledger);
+        ResumeRatioState {
+            rep_down: l.reported_down,
+            rep_up: l.reported_up,
+            rep_base_down: l.last_real_down,
+            rep_base_up: l.last_real_up,
+            rep_virt_up: l.virtual_up_added,
+            ratio_mode: l.mode_override,
+        }
+    };
+    save_resume_data_with_ratio(
         resume_path,
         ctx.info_hash,
         ctx.base_piece_length,
@@ -8435,6 +8740,7 @@ fn save_resume_snapshot(
         uploaded,
         peers,
         &renames,
+        Some(&ratio_state),
     )?;
     Ok(complete)
 }
@@ -8680,6 +8986,16 @@ struct ResumeStats {
     completed_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ResumeRatioState {
+    rep_down: u64,
+    rep_up: u64,
+    rep_base_down: u64,
+    rep_base_up: u64,
+    rep_virt_up: u64,
+    ratio_mode: Option<ratio_control::RatioMode>,
+}
+
 #[derive(Debug)]
 struct ResumeData {
     info_hash: [u8; 20],
@@ -8691,6 +9007,13 @@ struct ResumeData {
     uploaded: u64,
     peers: Vec<SocketAddr>,
     file_renames: Vec<(usize, String)>,
+    has_ratio_ledger: bool,
+    rep_down: u64,
+    rep_up: u64,
+    rep_base_down: u64,
+    rep_base_up: u64,
+    rep_virt_up: u64,
+    ratio_mode: Option<ratio_control::RatioMode>,
 }
 
 #[derive(Debug)]
@@ -9022,7 +9345,7 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(out)
 }
 
-fn write_atomic_file(
+pub(crate) fn write_atomic_file(
     path: &Path,
     data: &[u8],
     label: &str,
@@ -9512,6 +9835,19 @@ fn parse_resume_data(data: &[u8]) -> Result<ResumeData, String> {
     if file_renames.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err("duplicate resume file rename index".to_string());
     }
+    let has_ratio_ledger =
+        dict_get(&dict, b"rep_down").is_some() || dict_get(&dict, b"rep_up").is_some();
+    let rep_down = parse_resume_counter(&dict, b"rep_down", "rep_down")?;
+    let rep_up = parse_resume_counter(&dict, b"rep_up", "rep_up")?;
+    let rep_base_down = parse_resume_counter(&dict, b"rep_base_down", "rep_base_down")?;
+    let rep_base_up = parse_resume_counter(&dict, b"rep_base_up", "rep_base_up")?;
+    let rep_virt_up = parse_resume_counter(&dict, b"rep_virt_up", "rep_virt_up")?;
+    let ratio_mode = match dict_get(&dict, b"ratio_mode") {
+        Some(Value::Bytes(bytes)) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| ratio_control::RatioMode::parse(s).ok()),
+        _ => None,
+    };
     Ok(ResumeData {
         info_hash,
         piece_length,
@@ -9522,6 +9858,13 @@ fn parse_resume_data(data: &[u8]) -> Result<ResumeData, String> {
         uploaded,
         peers,
         file_renames,
+        has_ratio_ledger,
+        rep_down,
+        rep_up,
+        rep_base_down,
+        rep_base_up,
+        rep_virt_up,
+        ratio_mode,
     })
 }
 
@@ -9564,6 +9907,7 @@ fn load_resume_data_with_recovery(path: &Path) -> Option<ResumeData> {
     Some(resume)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn save_resume_data(
     path: &Path,
@@ -9576,6 +9920,35 @@ fn save_resume_data(
     uploaded: u64,
     peers: Vec<SocketAddr>,
     file_renames: &[(usize, String)],
+) -> Result<(), String> {
+    save_resume_data_with_ratio(
+        path,
+        info_hash,
+        base_piece_length,
+        bitfield,
+        file_priorities,
+        files,
+        downloaded,
+        uploaded,
+        peers,
+        file_renames,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_resume_data_with_ratio(
+    path: &Path,
+    info_hash: [u8; 20],
+    base_piece_length: u64,
+    bitfield: Vec<u8>,
+    file_priorities: &[u8],
+    files: Vec<ResumeFileStat>,
+    downloaded: u64,
+    uploaded: u64,
+    peers: Vec<SocketAddr>,
+    file_renames: &[(usize, String)],
+    ratio_state: Option<&ResumeRatioState>,
 ) -> Result<(), String> {
     if base_piece_length == 0 || base_piece_length > torrent::MAX_PIECE_LENGTH {
         return Err("resume piece length is invalid".to_string());
@@ -9644,6 +10017,34 @@ fn save_resume_data(
             .collect();
         dict.push((b"file_renames".to_vec(), Value::List(renames_list)));
     }
+    if let Some(ratio) = ratio_state {
+        dict.push((
+            b"rep_down".to_vec(),
+            Value::Int(ratio.rep_down.min(i64::MAX as u64) as i64),
+        ));
+        dict.push((
+            b"rep_up".to_vec(),
+            Value::Int(ratio.rep_up.min(i64::MAX as u64) as i64),
+        ));
+        dict.push((
+            b"rep_base_down".to_vec(),
+            Value::Int(ratio.rep_base_down.min(i64::MAX as u64) as i64),
+        ));
+        dict.push((
+            b"rep_base_up".to_vec(),
+            Value::Int(ratio.rep_base_up.min(i64::MAX as u64) as i64),
+        ));
+        dict.push((
+            b"rep_virt_up".to_vec(),
+            Value::Int(ratio.rep_virt_up.min(i64::MAX as u64) as i64),
+        ));
+        if let Some(mode) = ratio.ratio_mode {
+            dict.push((
+                b"ratio_mode".to_vec(),
+                Value::Bytes(mode.as_str().as_bytes().to_vec()),
+            ));
+        }
+    }
     let value = Value::Dict(dict);
     bencode::validate_structure(&value)
         .map_err(|err| format!("resume state structure exceeds parser limits: {err}"))?;
@@ -9685,6 +10086,64 @@ fn file_stat_path(path: &Path) -> Option<ResumeFileStat> {
         length: meta.len(),
         mtime,
     })
+}
+
+#[derive(Clone, Default)]
+struct RatioCliOverrides {
+    mode: Option<ratio_control::RatioMode>,
+    left_mode: Option<ratio_control::LeftMode>,
+    suppress_completed: Option<bool>,
+    dry_run: Option<bool>,
+    up_multiplier: Option<f64>,
+    down_multiplier: Option<f64>,
+    down_to_up_multiplier: Option<f64>,
+    sim_up_min_kbps: Option<u64>,
+    sim_up_max_kbps: Option<u64>,
+    target_ratio: Option<f64>,
+    require_peers: Option<bool>,
+    client_emulation: Option<ratio_control::ClientEmulation>,
+}
+
+impl RatioCliOverrides {
+    fn apply_to(&self, cfg: &mut ratio_control::RatioControlConfig) {
+        if let Some(v) = self.mode {
+            cfg.mode = v;
+        }
+        if let Some(v) = self.left_mode {
+            cfg.left_mode = v;
+        }
+        if let Some(v) = self.suppress_completed {
+            cfg.suppress_completed = v;
+        }
+        if let Some(v) = self.dry_run {
+            cfg.dry_run = v;
+        }
+        if let Some(v) = self.up_multiplier {
+            cfg.up_multiplier = v;
+        }
+        if let Some(v) = self.down_multiplier {
+            cfg.down_multiplier = v;
+        }
+        if let Some(v) = self.down_to_up_multiplier {
+            cfg.down_to_up_multiplier = v;
+        }
+        if let Some(v) = self.sim_up_min_kbps {
+            cfg.sim_up_min_kbps = v;
+        }
+        if let Some(v) = self.sim_up_max_kbps {
+            cfg.sim_up_max_kbps = v;
+        }
+        if let Some(v) = self.target_ratio {
+            cfg.target_ratio = v;
+        }
+        if let Some(v) = self.require_peers {
+            cfg.require_peers = v;
+        }
+        if let Some(v) = self.client_emulation {
+            cfg.client_emulation = v;
+        }
+        cfg.sanitize();
+    }
 }
 
 #[derive(Clone)]
@@ -9733,6 +10192,8 @@ struct Args {
     throttle_groups: Vec<(String, u64, u64)>,
     ratio_groups: Vec<(String, f64, String)>,
     schedules: Vec<(u64, String)>,
+    ratio_overrides: RatioCliOverrides,
+    open_browser: bool,
 }
 
 #[derive(Default)]
@@ -9757,6 +10218,7 @@ struct ConfigOverrides {
     torrent_upload_rate: Option<u64>,
     write_cache_bytes: Option<usize>,
     geoip_db: Option<PathBuf>,
+    ratio_overrides: RatioCliOverrides,
 }
 
 fn parse_flag<T: std::str::FromStr>(value: &str, flag: &str) -> Result<T, String> {
@@ -9828,6 +10290,8 @@ fn parse_args() -> Result<Args, String> {
     let mut throttle_groups: Vec<(String, u64, u64)> = Vec::new();
     let mut ratio_groups: Vec<(String, f64, String)> = Vec::new();
     let mut schedules: Vec<(u64, String)> = Vec::new();
+    let mut ratio_overrides = RatioCliOverrides::default();
+    let mut open_browser = false;
     let mut cli_numwant_set = false;
     let mut cli_max_peers_set = false;
     let mut cli_max_peers_torrent_set = false;
@@ -9856,6 +10320,7 @@ fn parse_args() -> Result<Args, String> {
             &mut torrent_upload_rate,
             &mut write_cache_bytes,
             &mut geoip_path,
+            &mut ratio_overrides,
         );
     }
     apply_overrides(
@@ -9881,6 +10346,7 @@ fn parse_args() -> Result<Args, String> {
         &mut torrent_upload_rate,
         &mut write_cache_bytes,
         &mut geoip_path,
+        &mut ratio_overrides,
     );
 
     let mut idx = 0usize;
@@ -10262,6 +10728,89 @@ fn parse_args() -> Result<Args, String> {
             idx += 2;
             continue;
         }
+        if arg == "--ratio-mode" {
+            let value = flag_value(&args_list, idx, "--ratio-mode")?;
+            ratio_overrides.mode = Some(ratio_control::RatioMode::parse(value)?);
+            idx += 2;
+            continue;
+        }
+        if arg == "--left-mode" {
+            let value = flag_value(&args_list, idx, "--left-mode")?;
+            ratio_overrides.left_mode = Some(ratio_control::LeftMode::parse(value)?);
+            idx += 2;
+            continue;
+        }
+        if arg == "--up-multiplier" {
+            let value = flag_value(&args_list, idx, "--up-multiplier")?;
+            let mult = parse_flag::<f64>(value, "--up-multiplier")?;
+            if !mult.is_finite() || mult < 0.0 {
+                return Err("--up-multiplier must be finite and >= 0".to_string());
+            }
+            ratio_overrides.up_multiplier = Some(mult);
+            idx += 2;
+            continue;
+        }
+        if arg == "--down-multiplier" {
+            let value = flag_value(&args_list, idx, "--down-multiplier")?;
+            let mult = parse_flag::<f64>(value, "--down-multiplier")?;
+            if !mult.is_finite() || mult < 0.0 {
+                return Err("--down-multiplier must be finite and >= 0".to_string());
+            }
+            ratio_overrides.down_multiplier = Some(mult);
+            idx += 2;
+            continue;
+        }
+        if arg == "--down-to-up-multiplier" {
+            let value = flag_value(&args_list, idx, "--down-to-up-multiplier")?;
+            let mult = parse_flag::<f64>(value, "--down-to-up-multiplier")?;
+            if !mult.is_finite() || mult < 0.0 {
+                return Err("--down-to-up-multiplier must be finite and >= 0".to_string());
+            }
+            ratio_overrides.down_to_up_multiplier = Some(mult);
+            idx += 2;
+            continue;
+        }
+        if arg == "--sim-up-kbps" {
+            let value = flag_value(&args_list, idx, "--sim-up-kbps")?;
+            if let Some((min_s, max_s)) = value.split_once('-') {
+                let min_v = parse_flag::<u64>(min_s, "--sim-up-kbps")?;
+                let max_v = parse_flag::<u64>(max_s, "--sim-up-kbps")?;
+                ratio_overrides.sim_up_min_kbps = Some(min_v);
+                ratio_overrides.sim_up_max_kbps = Some(max_v.max(min_v));
+            } else {
+                let v = parse_flag::<u64>(value, "--sim-up-kbps")?;
+                ratio_overrides.sim_up_min_kbps = Some(v);
+                ratio_overrides.sim_up_max_kbps = Some(v);
+            }
+            idx += 2;
+            continue;
+        }
+        if arg == "--target-ratio" {
+            let value = flag_value(&args_list, idx, "--target-ratio")?;
+            let ratio = parse_flag::<f64>(value, "--target-ratio")?;
+            if !ratio.is_finite() || ratio < 0.0 {
+                return Err("--target-ratio must be finite and >= 0".to_string());
+            }
+            ratio_overrides.target_ratio = Some(ratio);
+            idx += 2;
+            continue;
+        }
+        if arg == "--client-emulation" {
+            let value = flag_value(&args_list, idx, "--client-emulation")?;
+            ratio_overrides.client_emulation = Some(ratio_control::ClientEmulation::parse(value)?);
+            idx += 2;
+            continue;
+        }
+        if arg == "--suppress-completed" {
+            ratio_overrides.suppress_completed = Some(true);
+            idx += 1;
+            continue;
+        }
+        if arg == "--ratio-dry-run" {
+            ratio_overrides.dry_run = Some(true);
+            idx += 1;
+            continue;
+        }
         if arg.starts_with("magnet:") && magnet.is_none() {
             magnet = Some(arg.clone());
             idx += 1;
@@ -10308,9 +10857,27 @@ fn parse_args() -> Result<Args, String> {
         && watch_dirs.is_empty()
         && rss_feeds.is_empty()
     {
-        return Err(
-            "nothing to do: pass a .torrent file or magnet link, or use --ui, --tui, --watch or --rss (see --help)".to_string(),
-        );
+        if args_list.is_empty() {
+            ui = true;
+            open_browser = true;
+            if config_overrides
+                .as_ref()
+                .and_then(|c| c.download_dir.as_ref())
+                .is_none()
+                && env_overrides.download_dir.is_none()
+            {
+                if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+                    let dl = PathBuf::from(home).join("Downloads");
+                    if dl.is_dir() {
+                        download_dir = dl;
+                    }
+                }
+            }
+        } else {
+            return Err(
+                "nothing to do: pass a .torrent file or magnet link, or use --ui, --tui, --watch or --rss (see --help)".to_string(),
+            );
+        }
     }
     if max_peers_torrent == 0 {
         return Err("max peers per torrent must be > 0".to_string());
@@ -10363,7 +10930,26 @@ fn parse_args() -> Result<Args, String> {
         throttle_groups,
         ratio_groups,
         schedules,
+        ratio_overrides,
+        open_browser,
     })
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
 
 fn validate_ui_bind_addr(value: &str) -> Result<SocketAddr, String> {
@@ -10501,6 +11087,7 @@ fn apply_overrides(
     torrent_upload_rate: &mut u64,
     write_cache_bytes: &mut usize,
     geoip_path: &mut Option<PathBuf>,
+    ratio_overrides: &mut RatioCliOverrides,
 ) {
     if let Some(dir) = cfg.download_dir.clone() {
         *download_dir = dir;
@@ -10568,6 +11155,42 @@ fn apply_overrides(
     }
     if let Some(value) = cfg.geoip_db.clone() {
         *geoip_path = Some(value);
+    }
+    if cfg.ratio_overrides.mode.is_some() {
+        ratio_overrides.mode = cfg.ratio_overrides.mode;
+    }
+    if cfg.ratio_overrides.left_mode.is_some() {
+        ratio_overrides.left_mode = cfg.ratio_overrides.left_mode;
+    }
+    if cfg.ratio_overrides.suppress_completed.is_some() {
+        ratio_overrides.suppress_completed = cfg.ratio_overrides.suppress_completed;
+    }
+    if cfg.ratio_overrides.dry_run.is_some() {
+        ratio_overrides.dry_run = cfg.ratio_overrides.dry_run;
+    }
+    if cfg.ratio_overrides.up_multiplier.is_some() {
+        ratio_overrides.up_multiplier = cfg.ratio_overrides.up_multiplier;
+    }
+    if cfg.ratio_overrides.down_multiplier.is_some() {
+        ratio_overrides.down_multiplier = cfg.ratio_overrides.down_multiplier;
+    }
+    if cfg.ratio_overrides.down_to_up_multiplier.is_some() {
+        ratio_overrides.down_to_up_multiplier = cfg.ratio_overrides.down_to_up_multiplier;
+    }
+    if cfg.ratio_overrides.sim_up_min_kbps.is_some() {
+        ratio_overrides.sim_up_min_kbps = cfg.ratio_overrides.sim_up_min_kbps;
+    }
+    if cfg.ratio_overrides.sim_up_max_kbps.is_some() {
+        ratio_overrides.sim_up_max_kbps = cfg.ratio_overrides.sim_up_max_kbps;
+    }
+    if cfg.ratio_overrides.target_ratio.is_some() {
+        ratio_overrides.target_ratio = cfg.ratio_overrides.target_ratio;
+    }
+    if cfg.ratio_overrides.require_peers.is_some() {
+        ratio_overrides.require_peers = cfg.ratio_overrides.require_peers;
+    }
+    if cfg.ratio_overrides.client_emulation.is_some() {
+        ratio_overrides.client_emulation = cfg.ratio_overrides.client_emulation;
     }
 }
 
@@ -10646,6 +11269,66 @@ fn load_config_overrides(path: &Path) -> Result<ConfigOverrides, String> {
                 cfg.write_cache_bytes = warn_invalid(parse_size(value).ok(), &key, value);
             }
             "geoip_db" | "geoip" => cfg.geoip_db = Some(PathBuf::from(value)),
+            "ratio_mode" => {
+                cfg.ratio_overrides.mode =
+                    warn_invalid(ratio_control::RatioMode::parse(value).ok(), &key, value);
+            }
+            "left_mode" => {
+                cfg.ratio_overrides.left_mode =
+                    warn_invalid(ratio_control::LeftMode::parse(value).ok(), &key, value);
+            }
+            "suppress_completed" => {
+                cfg.ratio_overrides.suppress_completed = parse_bool_value(value);
+            }
+            "ratio_dry_run" => {
+                cfg.ratio_overrides.dry_run = parse_bool_value(value);
+            }
+            "up_multiplier" => {
+                cfg.ratio_overrides.up_multiplier = warn_invalid(
+                    value.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0),
+                    &key,
+                    value,
+                );
+            }
+            "down_multiplier" => {
+                cfg.ratio_overrides.down_multiplier = warn_invalid(
+                    value.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0),
+                    &key,
+                    value,
+                );
+            }
+            "down_to_up_multiplier" => {
+                cfg.ratio_overrides.down_to_up_multiplier = warn_invalid(
+                    value.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0),
+                    &key,
+                    value,
+                );
+            }
+            "sim_up_min_kbps" => {
+                cfg.ratio_overrides.sim_up_min_kbps =
+                    warn_invalid(value.parse::<u64>().ok(), &key, value);
+            }
+            "sim_up_max_kbps" => {
+                cfg.ratio_overrides.sim_up_max_kbps =
+                    warn_invalid(value.parse::<u64>().ok(), &key, value);
+            }
+            "target_ratio" => {
+                cfg.ratio_overrides.target_ratio = warn_invalid(
+                    value.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0),
+                    &key,
+                    value,
+                );
+            }
+            "require_peers" => {
+                cfg.ratio_overrides.require_peers = parse_bool_value(value);
+            }
+            "client_emulation" => {
+                cfg.ratio_overrides.client_emulation = warn_invalid(
+                    ratio_control::ClientEmulation::parse(value).ok(),
+                    &key,
+                    value,
+                );
+            }
             _ => return Err(format!("config line {} unknown key", line_no + 1)),
         }
     }
@@ -10711,6 +11394,13 @@ fn load_env_overrides() -> ConfigOverrides {
     if let Ok(value) = env::var("RUSTORRENT_WRITE_CACHE") {
         cfg.write_cache_bytes = parse_size(&value).ok();
     }
+    if let Ok(value) = env::var("RUSTORRENT_RATIO_MODE") {
+        cfg.ratio_overrides.mode = ratio_control::RatioMode::parse(&value).ok();
+    }
+    if let Ok(value) = env::var("RUSTORRENT_CLIENT_EMULATION") {
+        cfg.ratio_overrides.client_emulation =
+            ratio_control::ClientEmulation::parse(&value).ok();
+    }
     cfg
 }
 
@@ -10752,6 +11442,7 @@ struct AnnounceRound {
     completed_event: bool,
     any_success: bool,
     last_error: Option<String>,
+    payload: ratio_control::AnnouncePayload,
 }
 
 /// Transfer rates over a sliding five-second window.
@@ -10917,6 +11608,8 @@ fn safe_network_url_label(url: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn spawn_tracker_announces(
     trackers: &TrackerSet,
     info_hash: [u8; 20],
@@ -10931,6 +11624,40 @@ fn spawn_tracker_announces(
     proxy_config: Option<proxy::ProxyConfig>,
     wait_budget: Duration,
 ) -> (mpsc::Receiver<TrackerAnnounceOutcome>, usize) {
+    spawn_tracker_announces_with_ua(
+        trackers,
+        info_hash,
+        peer_id,
+        port,
+        uploaded,
+        downloaded,
+        left,
+        event,
+        numwant,
+        is_private,
+        proxy_config,
+        None,
+        wait_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tracker_announces_with_ua(
+    trackers: &TrackerSet,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    port: u16,
+    uploaded: u64,
+    downloaded: u64,
+    left: u64,
+    event: Option<&str>,
+    numwant: u32,
+    is_private: bool,
+    proxy_config: Option<proxy::ProxyConfig>,
+    user_agent: Option<&str>,
+    wait_budget: Duration,
+) -> (mpsc::Receiver<TrackerAnnounceOutcome>, usize) {
+    let user_agent = user_agent.map(str::to_string);
     let (tx, rx) = mpsc::channel::<TrackerAnnounceOutcome>();
     let event = event.map(str::to_string);
     let mut tasks = VecDeque::new();
@@ -10966,6 +11693,7 @@ fn spawn_tracker_announces(
         let tasks = Arc::clone(&tasks);
         let event = event.clone();
         let proxy_config = proxy_config.clone();
+        let user_agent = user_agent.clone();
         match spawn_worker(
             "tracker-announce".to_string(),
             PEER_THREAD_STACK,
@@ -10994,7 +11722,7 @@ fn spawn_tracker_announces(
                         )
                         .map_err(|err| err.to_string())
                     } else {
-                        tracker::announce_with_private_until(
+                        tracker::announce_with_private_and_ua_until(
                             &tracker_url,
                             info_hash,
                             peer_id,
@@ -11006,6 +11734,7 @@ fn spawn_tracker_announces(
                             numwant,
                             is_private,
                             proxy_config.as_ref(),
+                            user_agent.as_deref(),
                             stop_at,
                         )
                         .map_err(|err| err.to_string())
@@ -11033,7 +11762,8 @@ fn generate_peer_id() -> [u8; 20] {
     // Random suffix from the OS source: a time/pid seed gave torrents
     // started in the same instant identical peer ids.
     let mut out = [0u8; 20];
-    out[..8].copy_from_slice(b"-RT0001-");
+    let prefix = ratio_control_config().client_emulation.peer_id_prefix();
+    out[..8].copy_from_slice(prefix);
     out[8..16].copy_from_slice(&system_entropy_u64().to_le_bytes());
     out[16..].copy_from_slice(&system_entropy_u64().to_le_bytes()[..4]);
     out
@@ -12869,6 +13599,28 @@ fn set_torrent_label(
     update_ui(ui_state, |state| {
         update_torrent_entry(state, torrent_id, |torrent| {
             torrent.label = label.to_string();
+        });
+    });
+    Ok(())
+}
+
+fn set_torrent_ratio_mode(
+    registry: &SessionRegistry,
+    ui_state: &Option<Arc<Mutex<ui::UiState>>>,
+    torrent_id: u64,
+    mode: Option<ratio_control::RatioMode>,
+) -> Result<(), String> {
+    let context =
+        find_context_by_id(registry, torrent_id).ok_or_else(|| "torrent not found".to_string())?;
+    {
+        let mut ledger = lock_or_recover(&context.ratio_ledger);
+        ledger.mode_override = mode;
+    }
+    context.resume_save_requested.store(true, Ordering::Release);
+    let mode_str = mode.map(|m| m.as_str().to_string()).unwrap_or_default();
+    update_ui(ui_state, |state| {
+        update_torrent_entry(state, torrent_id, |torrent| {
+            torrent.ratio_mode_override = mode_str;
         });
     });
     Ok(())
@@ -15524,6 +16276,9 @@ mod core_helpers_tests {
             throttle_group: Arc::new(Mutex::new(None)),
             ratio_group: Arc::new(Mutex::new(None)),
             file_renames: Arc::new(Mutex::new(HashMap::new())),
+            ratio_ledger: Arc::new(Mutex::new(ratio_control::TorrentRatioLedger::new(
+                0, 0, 0, 0, 0, None,
+            ))),
             piece_complete: AtomicBool::new(false),
             endgame: AtomicBool::new(false),
             peer_workers: AtomicUsize::new(0),
@@ -16146,6 +16901,13 @@ mod core_helpers_tests {
             uploaded: 0,
             peers: Vec::new(),
             file_renames: vec![(0, "renamed.bin".to_string())],
+            has_ratio_ledger: false,
+            rep_down: 0,
+            rep_up: 0,
+            rep_base_down: 0,
+            rep_base_up: 0,
+            rep_virt_up: 0,
+            ratio_mode: None,
         };
         let mut pieces = piece::PieceManager::new(&meta).unwrap();
         let stats = resume_from_storage(
@@ -16183,6 +16945,13 @@ mod core_helpers_tests {
             uploaded: 0,
             peers: Vec::new(),
             file_renames: Vec::new(),
+            has_ratio_ledger: false,
+            rep_down: 0,
+            rep_up: 0,
+            rep_base_down: 0,
+            rep_base_up: 0,
+            rep_virt_up: 0,
+            ratio_mode: None,
         };
         let mut pieces = piece::PieceManager::new(&meta).unwrap();
 
@@ -18929,6 +19698,7 @@ mod core_helpers_tests {
             torrent_upload_rate: Some(40),
             write_cache_bytes: Some(50),
             geoip_db: None,
+            ratio_overrides: RatioCliOverrides::default(),
         };
 
         let mut download_dir = PathBuf::from(".");
@@ -18952,6 +19722,7 @@ mod core_helpers_tests {
         let mut torrent_upload_rate = 0;
         let mut write_cache_bytes = 0;
         let mut geoip_path = None;
+        let mut ratio_overrides = RatioCliOverrides::default();
         apply_overrides(
             &cfg,
             &mut download_dir,
@@ -18975,6 +19746,7 @@ mod core_helpers_tests {
             &mut torrent_upload_rate,
             &mut write_cache_bytes,
             &mut geoip_path,
+            &mut ratio_overrides,
         );
 
         assert_eq!(download_dir, PathBuf::from("/tmp/alt"));
@@ -19082,6 +19854,7 @@ mod core_helpers_tests {
         let mut torrent_upload_rate = 0;
         let mut write_cache_bytes = 0;
         let mut geoip_path = None;
+        let mut ratio_overrides = RatioCliOverrides::default();
 
         apply_overrides(
             &cfg,
@@ -19106,6 +19879,7 @@ mod core_helpers_tests {
             &mut torrent_upload_rate,
             &mut write_cache_bytes,
             &mut geoip_path,
+            &mut ratio_overrides,
         );
 
         assert_eq!(peer_profile, PeerProfile::Conservative);
@@ -19349,6 +20123,212 @@ write_cache=64k
             build_webseed_url("https://seed.example/base/", b"dir/file name#.bin", true),
             "https://seed.example/base/dir/file%20name%23.bin"
         );
+    }
+
+    #[test]
+    fn ratio_swap_mode_swaps_http_and_udp_tracker_announces_end_to_end() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, UdpSocket};
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_server = std::thread::spawn(move || {
+            let (mut stream, _) = http_listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = b"d8:intervali120e5:peers0:e";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            req
+        });
+
+        let udp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_socket.local_addr().unwrap().port();
+        let udp_server = std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let (n, peer) = udp_socket.recv_from(&mut buf).unwrap();
+            assert_eq!(n, 16);
+            let tx_id = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+            let mut conn_resp = [0u8; 16];
+            conn_resp[..4].copy_from_slice(&0u32.to_be_bytes());
+            conn_resp[4..8].copy_from_slice(&tx_id.to_be_bytes());
+            conn_resp[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+            udp_socket.send_to(&conn_resp, peer).unwrap();
+
+            let (n, peer) = udp_socket.recv_from(&mut buf).unwrap();
+            assert_eq!(n, 98);
+            let ann_tx = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+            let ann_down = u64::from_be_bytes(buf[56..64].try_into().unwrap());
+            let ann_left = u64::from_be_bytes(buf[64..72].try_into().unwrap());
+            let ann_up = u64::from_be_bytes(buf[72..80].try_into().unwrap());
+            let mut ann_resp = [0u8; 20];
+            ann_resp[..4].copy_from_slice(&1u32.to_be_bytes());
+            ann_resp[4..8].copy_from_slice(&ann_tx.to_be_bytes());
+            ann_resp[8..12].copy_from_slice(&60u32.to_be_bytes());
+            udp_socket.send_to(&ann_resp, peer).unwrap();
+            (ann_down, ann_left, ann_up)
+        });
+
+        let cfg = ratio_control::RatioControlConfig {
+            mode: ratio_control::RatioMode::Swap,
+            dry_run: false,
+            ..Default::default()
+        };
+        let mut ledger = ratio_control::TorrentRatioLedger::new(0, 0, 0, 0, 0, None);
+        let base_peer_id = *b"-RT0001-0123456789ab";
+        let payload = ratio_control::prepare_announce(
+            &mut ledger,
+            &cfg,
+            base_peer_id,
+            7_890,
+            123_456,
+            50_000,
+            173_456,
+            Some("started"),
+            50,
+            2,
+        );
+        let trackers = TrackerSet {
+            http: vec![format!("http://127.0.0.1:{http_port}/announce")],
+            udp: vec![format!("udp://127.0.0.1:{udp_port}/announce")],
+        };
+        let (rx, pending) = spawn_tracker_announces_with_ua(
+            &trackers,
+            [3u8; 20],
+            payload.peer_id,
+            6881,
+            payload.wire_uploaded,
+            payload.wire_downloaded,
+            payload.wire_left,
+            payload.wire_event.as_deref(),
+            50,
+            false,
+            None,
+            Some(payload.user_agent),
+            Duration::from_secs(5),
+        );
+        assert_eq!(pending, 2);
+        for _ in 0..2 {
+            let outcome = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(outcome.response.is_ok(), "{:?}", outcome.response.err());
+        }
+
+        let http_req = http_server.join().unwrap();
+        assert!(http_req.contains("uploaded=123456&downloaded=7890&left=50000"), "{http_req}");
+        assert!(http_req.contains("User-Agent: rustorrent/0.1"), "{http_req}");
+
+        let (udp_down, udp_left, udp_up) = udp_server.join().unwrap();
+        assert_eq!(udp_down, 7_890);
+        assert_eq!(udp_left, 50_000);
+        assert_eq!(udp_up, 123_456);
+    }
+
+    #[test]
+    fn client_emulation_changes_http_user_agent_and_peer_id() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_server = std::thread::spawn(move || {
+            let (mut stream, _) = http_listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = b"d8:intervali120e5:peers0:e";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            req
+        });
+
+        let cfg = ratio_control::RatioControlConfig {
+            client_emulation: ratio_control::ClientEmulation::QBittorrent5,
+            ..ratio_control::RatioControlConfig::default()
+        };
+        let mut ledger = ratio_control::TorrentRatioLedger::new(0, 0, 0, 0, 0, None);
+        let payload = ratio_control::prepare_announce(
+            &mut ledger,
+            &cfg,
+            *b"-RT0001-abcdefghijkl",
+            100,
+            200,
+            0,
+            200,
+            None,
+            50,
+            1,
+        );
+        let trackers = TrackerSet {
+            http: vec![format!("http://127.0.0.1:{http_port}/announce")],
+            udp: Vec::new(),
+        };
+        let (rx, _) = spawn_tracker_announces_with_ua(
+            &trackers,
+            [4u8; 20],
+            payload.peer_id,
+            6881,
+            payload.wire_uploaded,
+            payload.wire_downloaded,
+            payload.wire_left,
+            payload.wire_event.as_deref(),
+            50,
+            false,
+            None,
+            Some(payload.user_agent),
+            Duration::from_secs(5),
+        );
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().response.is_ok());
+
+        let req = http_server.join().unwrap();
+        assert!(req.contains("peer_id=-qB5030-abcdefghijkl"), "{req}");
+        assert!(req.contains("User-Agent: qBittorrent/5.0.3"), "{req}");
+    }
+
+    #[test]
+    fn resume_data_with_ratio_roundtrips_ledger_state() {
+        let root = temp_path("resume-ratio");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("test.resume");
+        let ratio = ResumeRatioState {
+            rep_down: 500,
+            rep_up: 90_000,
+            rep_base_down: 90_000,
+            rep_base_up: 500,
+            rep_virt_up: 1_000,
+            ratio_mode: Some(ratio_control::RatioMode::VirtualSeed),
+        };
+        save_resume_data_with_ratio(
+            &path,
+            [7u8; 20],
+            16_384,
+            vec![0x80],
+            &[piece::PRIORITY_NORMAL],
+            Vec::new(),
+            90_000,
+            500,
+            Vec::new(),
+            &[],
+            Some(&ratio),
+        )
+        .unwrap();
+        let loaded = load_resume_data(&path).unwrap();
+        assert!(loaded.has_ratio_ledger);
+        assert_eq!(loaded.rep_down, 500);
+        assert_eq!(loaded.rep_up, 90_000);
+        assert_eq!(loaded.rep_base_down, 90_000);
+        assert_eq!(loaded.rep_base_up, 500);
+        assert_eq!(loaded.rep_virt_up, 1_000);
+        assert_eq!(loaded.ratio_mode, Some(ratio_control::RatioMode::VirtualSeed));
+        let _ = fs::remove_dir_all(&root);
     }
 }
 
@@ -21339,6 +22319,10 @@ fn start_console_progress(
                     guard.session_downloaded_bytes =
                         SESSION_DOWNLOADED_BYTES.load(Ordering::SeqCst);
                     guard.session_uploaded_bytes = SESSION_UPLOADED_BYTES.load(Ordering::SeqCst);
+                    guard.session_reported_downloaded_bytes =
+                        SESSION_REPORTED_DOWNLOADED_BYTES.load(Ordering::SeqCst);
+                    guard.session_reported_uploaded_bytes =
+                        SESSION_REPORTED_UPLOADED_BYTES.load(Ordering::SeqCst);
                     guard.peer_connected = PEER_CONNECTED.load(Ordering::SeqCst);
                     guard.inbound_public_peers = INBOUND_PUBLIC_PEERS.load(Ordering::Relaxed);
                     guard.peer_disconnected = PEER_DISCONNECTED.load(Ordering::SeqCst);

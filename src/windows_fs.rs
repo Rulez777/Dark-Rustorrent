@@ -145,6 +145,16 @@ unsafe extern "system" {
         information: *mut c_void,
         information_size: u32,
     ) -> i32;
+    fn DeviceIoControl(
+        device: RawHandle,
+        io_control_code: u32,
+        in_buffer: *mut c_void,
+        in_buffer_size: u32,
+        out_buffer: *mut c_void,
+        out_buffer_size: u32,
+        bytes_returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -572,6 +582,27 @@ pub(crate) fn mark_delete(file: &File) -> io::Result<()> {
         )
     };
     nt_result(status)
+}
+
+const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+
+/// Mark a Windows payload file as sparse so random-offset BitTorrent writes
+/// do not synchronously zero-fill preceding gigabytes on NTFS.
+pub(crate) fn set_sparse(file: &File) -> bool {
+    let mut returned = 0u32;
+    // SAFETY: `file` is a valid open file handle and FSCTL_SET_SPARSE requires no input/output buffers.
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        ) != 0
+    }
 }
 
 struct NativeOpen {

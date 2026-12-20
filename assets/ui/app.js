@@ -49,6 +49,7 @@ const rate=v=>v>=1?bytes(v)+'/s':'–';
 function dur(s){s=Math.round(s);if(!(s>0))return '–';const d=s/86400|0,hr=s%86400/3600|0,m=s%3600/60|0;return d?`${d}d ${hr}h`:hr?`${hr}h ${m}m`:m?`${m}m`:`${s}s`}
 const pctText=p=>p>=100?'100%':(Math.floor(p*10)/10).toFixed(1)+'%';
 const ratioText=t=>t.downloaded_bytes>0?(t.uploaded_bytes/t.downloaded_bytes).toFixed(2):t.uploaded_bytes>0?'∞':'–';
+const repRatioText=t=>t.reported_downloaded_bytes>0?(t.reported_uploaded_bytes/t.reported_downloaded_bytes).toFixed(2):t.reported_uploaded_bytes>0?'∞':'–';
 const plural=(n,w)=>n+' '+w+(n===1?'':'s');
 
 /* api */
@@ -99,7 +100,7 @@ $('app').outerHTML=`<div class="app" id="app">
  <div class="nav-h">Library</div>${NAV.map(([f,l,n])=>navBtn(n,l,`data-f="${f}"`)).join('')}
  <div class="labels" id="labels"></div>
  <div class="nav-h">Tools</div>${navBtn('search','Search','data-v="search"')}${navBtn('rss','RSS','data-v="rss"')}${navBtn('sliders','Settings','data-v="settings"')}
- <div class="foot"><button class="net" id="net" data-a="net"><i></i><span id="netT"></span></button><svg class="spark" viewBox="0 0 100 34" preserveAspectRatio="none" role="img" aria-label="Recent transfer rates"><path class="sd"/><path class="su"/></svg><div class="tot"><span id="totDown"></span><span id="totUp"></span></div></div>
+ <div class="foot"><button class="net" id="net" data-a="net"><i></i><span id="netT"></span></button><svg class="spark" viewBox="0 0 100 34" preserveAspectRatio="none" role="img" aria-label="Recent transfer rates"><path class="sd"/><path class="su"/></svg><div class="tot"><span id="totDown"></span><span id="totUp"></span></div><div class="ratio-foot"><span id="ratioBadge"></span><span id="totRep"></span></div></div>
 </nav>
 <main class="main">
  <header class="bar">
@@ -139,6 +140,23 @@ $('app').outerHTML=`<div class="app" id="app">
   <section class="card"><h2>Connectivity</h2><div class="reach" id="reach" role="status"><i></i><div><b id="reachT"></b><p id="reachD"></p></div></div><button class="btn" id="fwBtn" data-a="fw" hidden>Allow incoming connections</button></section>
   <section class="card"><h2>Bandwidth</h2><p class="muted">Limits apply to all transfers. Use 0 for unlimited.</p>${field('limDown','Download limit',num('limDown',102400,64,'KiB/s'))}${field('limUp','Upload limit',num('limUp',102400,64,'KiB/s'))}</section>
   <section class="card"><h2>Seeding</h2>${field('ratio','Stop seeding at ratio',num('ratio',10,0.1,'0 = keep seeding'))}</section>
+  <section class="card"><h2>Ratio &amp; Tracker Control</h2><p class="muted">Controls how downloaded, uploaded, remaining bytes, and client identity are reported to trackers. By default, trackers receive real statistics and dry run is enabled.</p>
+   ${field('ratioMode','Reporting mode',choice('ratioMode',[['swap','Swap Down ↔ Up (Downloaded → Uploaded)'],['normal','Normal (Honest stats)'],['ghost_leech','Ghost Leech (0 Downloaded)'],['multiplier','Multiplier (Scale deltas)'],['virtual_seed','Virtual Seed (Simulated upload)']]))}
+   ${field('clientEmu','Client emulation',choice('clientEmu',[['rustorrent','Rustorrent (-RT0001-)'],['qbittorrent_5','qBittorrent 5.0.3 (-qB5030-)'],['qbittorrent_4','qBittorrent 4.6.7 (-qB4670-)'],['transmission_4','Transmission 4.0.6 (-TR4060-)'],['deluge_2','Deluge 2.1.1 (-DE2110-)'],['utorrent_3','uTorrent 3.6.0 (-UT360W-)'],['rtorrent','rTorrent (-lt0D80-)']]))}
+   ${field('leftMode','Remaining bytes (left)',choice('leftMode',[['real','Real remaining bytes'],['zero','Always 0 (Seeder)'],['full','Always full size (0% Leecher)']]))}
+   ${field('upMult','Upload multiplier',num('upMult',1000,0.1,'× (multiplier/virtual_seed)'))}
+   ${field('downMult','Download multiplier',num('downMult',1000,0.1,'× (multiplier/virtual_seed)'))}
+   ${field('d2uMult','Down → Up multiplier',num('d2uMult',1000,0.1,'× (multiplier)'))}
+   ${field('simUpMin','Virtual upload min',num('simUpMin',1000000,64,'KiB/s (virtual_seed)'))}
+   ${field('simUpMax','Virtual upload max',num('simUpMax',1000000,64,'KiB/s (virtual_seed)'))}
+   ${field('targetRatio','Virtual target ratio cap',num('targetRatio',1000,0.1,'0 = unlimited'))}
+   <div class="checks" style="margin-top:10px">
+    <label class="chk"><input id="reqPeers" type="checkbox">Virtual seed only when peers exist</label>
+    <label class="chk"><input id="suppressDone" type="checkbox">Suppress completed event</label>
+    <label class="chk"><input id="dryRun" type="checkbox">Dry-run (send real stats, log simulated)</label>
+   </div>
+   <div class="sect"><h3>Recent tracker announces <button class="btn sm" type="button" data-a="rlog">Refresh</button></h3><div class="rlog" id="announceLog">Click Refresh or wait for an announce…</div></div>
+  </section>
   <section class="card"><h2>Connections</h2>${field('profile','Peer profile',choice('profile',[['conservative','Conservative'],['balanced','Balanced'],['aggressive','Aggressive']]),'<span id="profileNote"></span>')}${field('peersTorrent','Connections per transfer',num('peersTorrent',1000,10,'peers'),'More connections find more peers to upload to. qBittorrent uses 100.')}</section>
   <section class="card"><h2>Appearance</h2>${field('appearance','Theme',choice('appearance',[['system','Match system'],['light','Light'],['dark','Dark']]))}</section>
   <section class="card"><h2>Session</h2><dl class="kv" id="session"></dl></section>
@@ -266,6 +284,9 @@ function renderSide(){
   attr(sp.firstChild,'d',n>1&&dh.length?`M0,34 L${pts(dh)} L100,34 Z`:'M0,33 L100,33');
   attr(sp.lastChild,'d',n>1&&uh.length?'M'+pts(uh):'');
   txt($('totDown'),'↓ '+bytes(G.session_downloaded_bytes));txt($('totUp'),'↑ '+bytes(G.session_uploaded_bytes));
+  const modeLbl=(G.ratio_mode||'normal').toUpperCase()+(G.ratio_dry_run?' (DRY)':'');
+  txt($('ratioBadge'),'Tracker: '+modeLbl);
+  txt($('totRep'),'T↓'+bytes(G.session_reported_downloaded_bytes||0)+' ↑'+bytes(G.session_reported_uploaded_bytes||0));
 }
 function makeRow(id){
   const r={id,name:h('span.nm'),tag:h('span.badge',{hidden:true}),sub:h('span.sub'),pill:h('span.pill'),fill:h('i'),pct:h('span.pct'),
@@ -323,10 +344,13 @@ function makeDetail(r){
   r.cc=h('div.chips');r.diag=h('p.mono');
   r.pl=h('div',empty('Loading peers…'));
   r.panels.peers.append(dl,h('div.sect',h('h3',{text:'Connected peers'}),r.pl),r.ccs=h('div.sect',{hidden:true},h('h3',{text:'Peers by country'}),r.cc),r.diags=h('div.sect',{hidden:true},h('h3',{text:'Diagnostics'}),r.diag));
-  [dl,r.info]=kv([['dir','Save to'],['size','Size'],['pieces','Pieces'],['down','Downloaded'],['up','Uploaded'],['ratio','Ratio'],['hash','Info hash'],['ver','Format'],['pre','Preallocated']]);
+  [dl,r.info]=kv([['dir','Save to'],['size','Size'],['pieces','Pieces'],['down','Downloaded'],['up','Uploaded'],['ratio','Ratio'],['rdown','Tracker Down'],['rup','Tracker Up'],['rratio','Tracker Ratio'],['hash','Info hash'],['ver','Format'],['pre','Preallocated']]);
   r.info.hash.className='mono';
   r.labelIn=h('input.in',{'aria-label':'Transfer label',placeholder:'No label',maxlength:'128'});
+  r.ratioSel=h('select.in',{'aria-label':'Tracker reporting mode'},...[['inherit','Inherit global'],['swap','Swap Down ↔ Up'],['normal','Normal (Honest)'],['ghost_leech','Ghost Leech (0 Down)'],['multiplier','Multiplier'],['virtual_seed','Virtual Seed']].map(([v,l])=>h('option',{value:v,text:l})));
+  r.ratioSel.classList.add('tr-rmode');
   r.panels.info.append(dl,h('div.sect',h('h3',{text:'Label'}),h('form.inline',{'data-f':'label'},r.labelIn,h('button.btn',{text:'Save label'}))),
+    h('div.sect',h('h3',{text:'Tracker reporting mode'}),h('div.inline',r.ratioSel)),
     h('div.dacts',btn('Open folder','folder','folder'),r.stop=btn('Stop','stop','stop'),btn('Recheck','recheck','recheck'),btn('Archive','archive','archive'),btn('Remove transfer…','trash','remove','.danger')));
   r.el.append(r.dt);selectTab(r,lastTab);
 }
@@ -340,7 +364,10 @@ function updateDetail(r,t,s){
   if(r.tab==='info'){
     const f=r.info;
     txt(f.dir,t.download_dir||'–');txt(f.size,bytes(t.total_bytes));txt(f.pieces,`${t.completed_pieces} of ${t.total_pieces}`);
-    txt(f.down,bytes(t.downloaded_bytes));txt(f.up,bytes(t.uploaded_bytes));txt(f.ratio,ratioText(t));txt(f.hash,t.info_hash||'–');
+    txt(f.down,bytes(t.downloaded_bytes));txt(f.up,bytes(t.uploaded_bytes));txt(f.ratio,ratioText(t));
+    txt(f.rdown,bytes(t.reported_downloaded_bytes||0));txt(f.rup,bytes(t.reported_uploaded_bytes||0));txt(f.rratio,repRatioText(t));
+    txt(f.hash,t.info_hash||'–');
+    if(document.activeElement!==r.ratioSel&&r.ratioSel.value!==(t.ratio_mode_override||'inherit'))r.ratioSel.value=t.ratio_mode_override||'inherit';
     txt(f.ver,t.meta_version===2?'v2':t.meta_version===3?'Hybrid v1 + v2':'v1');txt(f.pre,t.preallocate?'Yes':'No');
     if(document.activeElement!==r.labelIn&&!r.labelIn.dataset.dirty&&r.labelIn.value!==t.label)r.labelIn.value=t.label;
     r.stop.disabled=s.stopping||/^(loading|fetching metadata)$/.test(t.status);txt(r.stop.lastChild,s.stopping?'Stopping…':'Stop');
@@ -723,9 +750,16 @@ function renderSettings(force){
   set('limDown',Math.round((G.global_download_limit_bps||0)/1024));set('limUp',Math.round((G.global_upload_limit_bps||0)/1024));
   set('ratio',G.seed_ratio||0);set('profile',G.peer_profile||'balanced');
   set('peersTorrent',G.peer_profile_torrent_limit||100);
+  set('ratioMode',G.ratio_mode||'normal');set('clientEmu',G.client_emulation||'rustorrent');set('leftMode',G.ratio_left_mode||'real');
+  set('upMult',G.ratio_up_multiplier??1);set('downMult',G.ratio_down_multiplier??1);set('d2uMult',G.ratio_down_to_up_multiplier??1);
+  set('simUpMin',G.ratio_sim_up_min_kbps??256);set('simUpMax',G.ratio_sim_up_max_kbps??2048);set('targetRatio',G.ratio_target_ratio??0);
+  const chk=(id,v)=>{const e=$(id);if(force||document.activeElement!==e&&!e.dataset.dirty)e.checked=!!v};
+  chk('reqPeers',G.ratio_require_peers??true);chk('suppressDone',G.ratio_suppress_completed);chk('dryRun',G.ratio_dry_run??true);
+  if(force)loadAnnounceLog();
   txt($('profileNote'),G.peer_profile_global_limit?`Up to ${G.peer_profile_global_limit} peers in total.`:'');
   const maps=[G.natpmp_status,G.upnp_status].filter(Boolean),mapped=maps.filter(m=>m.startsWith('mapped ')),sum=k=>[...T.values()].reduce((a,t)=>a+t[k],0);
   const pairs=[['Version',G.version],['Default save location',G.download_dir],['Downloaded this session',bytes(G.session_downloaded_bytes)],['Uploaded this session',bytes(G.session_uploaded_bytes)],
+    ['Tracker reported down',bytes(G.session_reported_downloaded_bytes||0)],['Tracker reported up',bytes(G.session_reported_uploaded_bytes||0)],['Tracker mode',(G.ratio_mode||'normal')+(G.ratio_dry_run?' (dry-run)':'')],
     ['Peers',`${sum('active_peers')} connected · ${sum('tracker_peers')} known`],['Connections',`${G.peer_connected||0} opened · ${G.peer_disconnected||0} closed`],
     ['Incoming port',G.incoming_port||'–'],['Port mapping',(mapped.length?mapped:maps).join(' · ')||'–'],
     ['Disk latency',`read ${(G.disk_read_ms_avg||0).toFixed(1)} ms · write ${(G.disk_write_ms_avg||0).toFixed(1)} ms`],['Proxy',G.proxy_label]].filter(p=>p[1]!=null&&p[1]!=='');
@@ -733,10 +767,35 @@ function renderSettings(force){
   if(dl.dataset.k!==key){dl.dataset.k=key;dl.replaceChildren(...pairs.flatMap(([k,v])=>[h('dt',{text:k}),h('dd',{text:v})]))}
 }
 function clampInput(e,max,round){const v=Math.max(0,Math.min(max,round(+e.value||0)));e.value=v;delete e.dataset.dirty;return v}
+async function loadAnnounceLog(){
+  const box=$('announceLog');if(!box)return;
+  try{
+    const d=await getJSON('/ratio-control/log'),es=d.entries||[];
+    if(!es.length)return box.replaceChildren(h('span.muted',{text:'No tracker announces recorded yet in this session.'}));
+    box.replaceChildren(...es.map(e=>h('div.rlog-row',
+      h('span',{class:e.ok?'rlog-ok':'rlog-bad',text:e.ok?'OK ':'ERR '}),
+      h('span',{text:`[${e.mode}${e.dry_run?'/DRY':''}] ${e.torrent} → ${e.tracker} (${e.event}) `}),
+      h('span',{text:`wire ↑${bytes(e.wire_up)} ↓${bytes(e.wire_down)} left=${bytes(e.wire_left)} | sim ↑${bytes(e.sim_up)} ↓${bytes(e.sim_down)} | ${e.client} (${e.detail})`}))));
+  }catch(err){box.replaceChildren(h('span.rlog-bad',{text:'Failed to load announce log: '+err.message}))}
+}
+function saveRatioControl(){
+  const body={
+    mode:$('ratioMode').value,client_emulation:$('clientEmu').value,left_mode:$('leftMode').value,
+    up_multiplier:clampInput($('upMult'),1000,v=>Math.round(v*100)/100),
+    down_multiplier:clampInput($('downMult'),1000,v=>Math.round(v*100)/100),
+    down_to_up_multiplier:clampInput($('d2uMult'),1000,v=>Math.round(v*100)/100),
+    sim_up_min_kbps:clampInput($('simUpMin'),1000000,Math.round),
+    sim_up_max_kbps:clampInput($('simUpMax'),1000000,Math.round),
+    target_ratio:clampInput($('targetRatio'),1000,v=>Math.round(v*100)/100),
+    require_peers:$('reqPeers').checked?1:0,suppress_completed:$('suppressDone').checked?1:0,dry_run:$('dryRun').checked?1:0
+  };
+  for(const k of ['ratioMode','clientEmu','leftMode','reqPeers','suppressDone','dryRun'])delete $(k).dataset.dirty;
+  act('/settings/ratio-control',body,'Ratio control saved');
+}
 
 /* events */
 const CLICK={
-  net:()=>go('settings'),
+  net:()=>go('settings'),rlog:()=>loadAnnounceLog(),
   fw:el=>{el.disabled=true;act('/network/allow-firewall',null,'Firewall updated','Peers can now connect to Rustorrent.').finally(()=>{el.disabled=false})},
   add:()=>openAdd(),'submit-add':submitAdd,browse:browseDir,'rm-go':removeGo,pcat:()=>loadCatalog(true),
   close:el=>closeDialog(el.closest('dialog')),
@@ -803,6 +862,8 @@ on('change',e=>{
   else if(t.classList.contains('prio')&&r)act('/file-priority',{id:r.id,index:t.dataset.i,priority:t.value});
   else if(id==='limDown'||id==='limUp')act('/rate-limits',{download_kbps:clampInput($('limDown'),102400,Math.round),upload_kbps:clampInput($('limUp'),102400,Math.round)},'Bandwidth limits saved');
   else if(id==='ratio')act('/settings/seed-ratio',{ratio:clampInput(t,10,v=>Math.round(v*100)/100)},'Seeding limit saved');
+  else if(['ratioMode','clientEmu','leftMode','upMult','downMult','d2uMult','simUpMin','simUpMax','targetRatio','reqPeers','suppressDone','dryRun'].includes(id))saveRatioControl();
+  else if(t.classList.contains('tr-rmode')&&r)act('/torrent/ratio-control',{id:r.id,mode:t.value},'Torrent tracker mode updated');
   else if(id==='profile'){delete t.dataset.dirty;act('/settings/peer-profile',{profile:t.value},'Peer profile saved')}
   else if(id==='peersTorrent'){const v=Math.max(1,clampInput(t,1000,Math.round));t.value=v;act('/settings/peer-limit',{per_torrent:v},'Connections per transfer saved')}
   else if(id==='appearance'){const v=t.value==='system'?'':t.value;store.set('theme',v||null);applyTheme(v)}

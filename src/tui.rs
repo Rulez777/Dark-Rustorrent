@@ -304,6 +304,20 @@ impl Tui {
                 self.act(result, &format!("peer profile: {}", PROFILES[next]));
                 return Some(false);
             }
+            Key::Char('M') if self.view == 3 => {
+                const RATIO_MODES: [&str; 5] =
+                    ["swap", "normal", "ghost_leech", "multiplier", "virtual_seed"];
+                let current = self.status.s("ratio_mode");
+                let next = RATIO_MODES
+                    .iter()
+                    .position(|m| *m == current)
+                    .map_or(0, |i| (i + 1) % RATIO_MODES.len());
+                let result = self
+                    .client
+                    .post("/settings/ratio-control", &[("mode", RATIO_MODES[next])]);
+                self.act(result, &format!("tracker ratio mode: {}", RATIO_MODES[next]));
+                return Some(false);
+            }
             _ => {
                 return match self.view {
                     0 => self.handle_transfers(key),
@@ -581,7 +595,7 @@ impl Tui {
                     screen.line(&format!("  {line}"));
                 }
                 screen.line("");
-                screen.line("  \x1b[2mL\x1b[0m set limits   \x1b[2mR\x1b[0m seed ratio   \x1b[2mP\x1b[0m next peer profile");
+                screen.line("  \x1b[2mL\x1b[0m set limits   \x1b[2mR\x1b[0m seed ratio   \x1b[2mP\x1b[0m next peer profile   \x1b[2mM\x1b[0m next tracker mode");
             }
         }
         if self.help {
@@ -617,7 +631,7 @@ impl Tui {
                 0 => " a add  space pause  s stop  v verify  d remove  b label  Enter details  Tab filter  / find  ? help  q quit",
                 1 => " s search  ↑↓ select  Enter add  1-4 views  q quit",
                 2 => " a add feed  r add rule  d remove  1-4 views  q quit",
-                _ => " L limits  R ratio  P profile  1-4 views  q quit",
+                _ => " L limits  R ratio  P profile  M tracker mode  1-4 views  q quit",
             }
             .to_string()
         };
@@ -847,7 +861,7 @@ const HELP: [&str; 14] = [
     "  Enter      Details; ←→ Info/Files/Trackers",
     "  Tab /      Cycle state filter, find by name",
     "  L          Global rate limits (e.g. 5m 1m)",
-    "  R P        Seed ratio, peer profile (Session)",
+    "  R P M      Seed ratio, peer profile, tracker mode (Session)",
     "  q          Quit",
     "  Press any key to close",
 ];
